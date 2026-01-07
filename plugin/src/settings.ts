@@ -1,0 +1,357 @@
+// ════════════════════════════════════════════════════════════════════════════
+// Settings
+// ════════════════════════════════════════════════════════════════════════════
+
+import { App, Notice, PluginSettingTab, Setting } from "obsidian";
+import type ChromaDBSyncPlugin from "./main";
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Settings Interface
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface ChromaDBSyncSettings {
+    syncEnabled:           boolean;
+    debugEnabled:          boolean;
+    chromaDbUrl:           string;
+    collectionName:        string;
+    enablePeriodicSync:    boolean;
+    syncIntervalMinutes:   number;
+    chunkByHeaders:        boolean;
+    maxChunkSize:          number;
+    includeFolders:        string[];
+    excludeFolders:        string[];
+    excludePatterns:       string[];
+    includeFrontmatter:    boolean;
+    includeWikilinks:      boolean;
+    includeTags:           boolean;
+}
+
+export const DEFAULT_SETTINGS: ChromaDBSyncSettings = {
+    syncEnabled:           false,  // OFF by default - must explicitly enable
+    debugEnabled:          true,   // ON by default during development
+    chromaDbUrl:           "http://10.10.10.136:8001",
+    collectionName:        "",     // Empty = will use vault name
+    enablePeriodicSync:    false,  // OFF by default
+    syncIntervalMinutes:   15,
+    chunkByHeaders:        true,
+    maxChunkSize:          2000,
+    includeFolders:        [],     // Empty = sync entire vault
+    excludeFolders:        [".obsidian", ".trash"],
+    excludePatterns:       [],
+    includeFrontmatter:    true,
+    includeWikilinks:      true,
+    includeTags:           true,
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Settings Tab
+// ─────────────────────────────────────────────────────────────────────────────
+
+export class ChromaDBSyncSettingTab extends PluginSettingTab {
+    plugin: ChromaDBSyncPlugin;
+
+    constructor(app: App, plugin: ChromaDBSyncPlugin) {
+        super(app, plugin);
+        this.plugin = plugin;
+    }
+
+    display(): void {
+        const { containerEl } = this;
+        containerEl.empty();
+
+        // ═════════════════════════════════════════════════════════════════════
+        // Master Control
+        // ═════════════════════════════════════════════════════════════════════
+
+        containerEl.createEl("h2", { text: "Sync Control" });
+
+        const syncEnabledSetting = new Setting(containerEl)
+            .setName("Enable sync")
+            .setDesc("Master switch - sync is completely disabled when off")
+            .addToggle((toggle) =>
+                toggle
+                    .setValue(this.plugin.settings.syncEnabled)
+                    .onChange(async (value) => {
+                        this.plugin.settings.syncEnabled = value;
+                        await this.plugin.saveSettings();
+                        this.plugin.updateStatusBar();
+                    })
+            );
+
+        if (!this.plugin.settings.syncEnabled) {
+            syncEnabledSetting.descEl.createEl("strong", {
+                text: " (Currently disabled - no syncing will occur)",
+                cls:  "mod-warning",
+            });
+        }
+
+        new Setting(containerEl)
+            .setName("Include folders")
+            .setDesc("Only sync files in these folders (comma-separated). Leave empty to sync entire vault.")
+            .addText((text) =>
+                text
+                    .setPlaceholder("Projects, Notes, Work")
+                    .setValue(this.plugin.settings.includeFolders.join(", "))
+                    .onChange(async (value) => {
+                        this.plugin.settings.includeFolders = value
+                            .split(",")
+                            .map((s) => s.trim())
+                            .filter((s) => s.length > 0);
+                        await this.plugin.saveSettings();
+                    })
+            );
+
+        // ═════════════════════════════════════════════════════════════════════
+        // Connection Settings
+        // ═════════════════════════════════════════════════════════════════════
+
+        containerEl.createEl("h2", { text: "Connection" });
+
+        new Setting(containerEl)
+            .setName("ChromaDB URL")
+            .setDesc("URL of your ChromaDB server (e.g., http://10.10.10.136:8001)")
+            .addText((text) =>
+                text
+                    .setPlaceholder("http://localhost:8000")
+                    .setValue(this.plugin.settings.chromaDbUrl)
+                    .onChange(async (value) => {
+                        this.plugin.settings.chromaDbUrl = value;
+                        await this.plugin.saveSettings();
+                    })
+            );
+
+        new Setting(containerEl)
+            .setName("Collection name")
+            .setDesc("Name of the ChromaDB collection. Leave empty to use vault name.")
+            .addText((text) =>
+                text
+                    .setPlaceholder(this.plugin.getVaultName())
+                    .setValue(this.plugin.settings.collectionName)
+                    .onChange(async (value) => {
+                        this.plugin.settings.collectionName = value;
+                        await this.plugin.saveSettings();
+                    })
+            );
+
+        // ═════════════════════════════════════════════════════════════════════
+        // Sync Settings
+        // ═════════════════════════════════════════════════════════════════════
+
+        containerEl.createEl("h2", { text: "Sync" });
+
+        new Setting(containerEl)
+            .setName("Enable periodic sync")
+            .setDesc("Automatically sync modified files at regular intervals")
+            .addToggle((toggle) =>
+                toggle
+                    .setValue(this.plugin.settings.enablePeriodicSync)
+                    .onChange(async (value) => {
+                        this.plugin.settings.enablePeriodicSync = value;
+                        await this.plugin.saveSettings();
+                    })
+            );
+
+        new Setting(containerEl)
+            .setName("Sync interval (minutes)")
+            .setDesc("How often to sync modified files (when periodic sync is enabled)")
+            .addSlider((slider) =>
+                slider
+                    .setLimits(1, 60, 1)
+                    .setValue(this.plugin.settings.syncIntervalMinutes)
+                    .setDynamicTooltip()
+                    .onChange(async (value) => {
+                        this.plugin.settings.syncIntervalMinutes = value;
+                        await this.plugin.saveSettings();
+                    })
+            );
+
+        // ═════════════════════════════════════════════════════════════════════
+        // Chunking Settings
+        // ═════════════════════════════════════════════════════════════════════
+
+        containerEl.createEl("h2", { text: "Chunking" });
+
+        new Setting(containerEl)
+            .setName("Chunk by headers")
+            .setDesc("Split documents at markdown headers (recommended for better context)")
+            .addToggle((toggle) =>
+                toggle
+                    .setValue(this.plugin.settings.chunkByHeaders)
+                    .onChange(async (value) => {
+                        this.plugin.settings.chunkByHeaders = value;
+                        await this.plugin.saveSettings();
+                    })
+            );
+
+        new Setting(containerEl)
+            .setName("Max chunk size")
+            .setDesc("Maximum characters per chunk (chunks exceeding this will be split)")
+            .addText((text) =>
+                text
+                    .setPlaceholder("2000")
+                    .setValue(String(this.plugin.settings.maxChunkSize))
+                    .onChange(async (value) => {
+                        const num = parseInt(value);
+                        if (!isNaN(num) && num > 0) {
+                            this.plugin.settings.maxChunkSize = num;
+                            await this.plugin.saveSettings();
+                        }
+                    })
+            );
+
+        // ═════════════════════════════════════════════════════════════════════
+        // Metadata Settings
+        // ═════════════════════════════════════════════════════════════════════
+
+        containerEl.createEl("h2", { text: "Metadata" });
+
+        new Setting(containerEl)
+            .setName("Include frontmatter")
+            .setDesc("Extract YAML frontmatter as searchable metadata")
+            .addToggle((toggle) =>
+                toggle
+                    .setValue(this.plugin.settings.includeFrontmatter)
+                    .onChange(async (value) => {
+                        this.plugin.settings.includeFrontmatter = value;
+                        await this.plugin.saveSettings();
+                    })
+            );
+
+        new Setting(containerEl)
+            .setName("Include wikilinks")
+            .setDesc("Extract [[wikilinks]] for graph-based queries")
+            .addToggle((toggle) =>
+                toggle
+                    .setValue(this.plugin.settings.includeWikilinks)
+                    .onChange(async (value) => {
+                        this.plugin.settings.includeWikilinks = value;
+                        await this.plugin.saveSettings();
+                    })
+            );
+
+        new Setting(containerEl)
+            .setName("Include tags")
+            .setDesc("Extract #tags as searchable metadata")
+            .addToggle((toggle) =>
+                toggle
+                    .setValue(this.plugin.settings.includeTags)
+                    .onChange(async (value) => {
+                        this.plugin.settings.includeTags = value;
+                        await this.plugin.saveSettings();
+                    })
+            );
+
+        // ═════════════════════════════════════════════════════════════════════
+        // Exclusions
+        // ═════════════════════════════════════════════════════════════════════
+
+        containerEl.createEl("h2", { text: "Exclusions" });
+
+        new Setting(containerEl)
+            .setName("Exclude folders")
+            .setDesc("Folders to exclude from sync (comma-separated)")
+            .addText((text) =>
+                text
+                    .setPlaceholder(".obsidian, .trash")
+                    .setValue(this.plugin.settings.excludeFolders.join(", "))
+                    .onChange(async (value) => {
+                        this.plugin.settings.excludeFolders = value
+                            .split(",")
+                            .map((s) => s.trim())
+                            .filter((s) => s.length > 0);
+                        await this.plugin.saveSettings();
+                    })
+            );
+
+        new Setting(containerEl)
+            .setName("Exclude patterns")
+            .setDesc("File patterns to exclude (comma-separated, e.g., **/daily/*.md)")
+            .addText((text) =>
+                text
+                    .setPlaceholder("**/templates/*.md")
+                    .setValue(this.plugin.settings.excludePatterns.join(", "))
+                    .onChange(async (value) => {
+                        this.plugin.settings.excludePatterns = value
+                            .split(",")
+                            .map((s) => s.trim())
+                            .filter((s) => s.length > 0);
+                        await this.plugin.saveSettings();
+                    })
+            );
+
+        // ═════════════════════════════════════════════════════════════════════
+        // Actions
+        // ═════════════════════════════════════════════════════════════════════
+
+        containerEl.createEl("h2", { text: "Actions" });
+
+        new Setting(containerEl)
+            .setName("Test connection")
+            .setDesc("Verify ChromaDB server is reachable")
+            .addButton((btn) =>
+                btn.setButtonText("Test").onClick(async () => {
+                    try {
+                        const ok = await this.plugin.chromaClient.testConnection();
+                        if (ok) {
+                            btn.setButtonText("Connected!");
+                            setTimeout(() => btn.setButtonText("Test"), 2000);
+                        }
+                    } catch (e) {
+                        btn.setButtonText("Failed");
+                        setTimeout(() => btn.setButtonText("Test"), 2000);
+                    }
+                })
+            );
+
+        new Setting(containerEl)
+            .setName("Preview sync")
+            .setDesc("Show what would be synced without actually syncing (dry run)")
+            .addButton((btn) =>
+                btn.setButtonText("Preview").onClick(async () => {
+                    await this.plugin.runDryRun();
+                })
+            );
+
+        new Setting(containerEl)
+            .setName("Full sync")
+            .setDesc("Re-sync entire vault (may take a while for large vaults)")
+            .addButton((btn) =>
+                btn.setButtonText("Sync All").onClick(async () => {
+                    if (!this.plugin.settings.syncEnabled) {
+                        new Notice("Sync is disabled. Enable it first in Sync Control.");
+                        return;
+                    }
+                    await this.plugin.runFullSync();
+                })
+            );
+
+        // ═════════════════════════════════════════════════════════════════════
+        // Debug
+        // ═════════════════════════════════════════════════════════════════════
+
+        containerEl.createEl("h2", { text: "Debug" });
+
+        new Setting(containerEl)
+            .setName("Enable debug logging")
+            .setDesc("Write debug logs to chromadb-sync-debug.log in the plugin folder")
+            .addToggle((toggle) =>
+                toggle
+                    .setValue(this.plugin.settings.debugEnabled)
+                    .onChange(async (value) => {
+                        this.plugin.settings.debugEnabled = value;
+                        await this.plugin.saveSettings();
+                        this.plugin.logger.setEnabled(value);
+                    })
+            );
+
+        new Setting(containerEl)
+            .setName("Clear debug log")
+            .setDesc("Delete contents of the debug log file")
+            .addButton((btn) =>
+                btn.setButtonText("Clear").onClick(async () => {
+                    await this.plugin.logger.clear();
+                    new Notice("Debug log cleared");
+                })
+            );
+    }
+}
