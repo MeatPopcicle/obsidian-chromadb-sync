@@ -15,6 +15,41 @@ import type { DebugLogger } from "./debug-logger";
 const MARKDOWN_EXTENSIONS = ["md"];
 const PDF_EXTENSIONS      = ["pdf"];
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Folder Tag Utilities
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Strip common prefixes from folder names.
+ * Handles patterns like:
+ *   - "01_BCM11"    → "BCM11"
+ *   - "1.2.3 Docs"  → "Docs"
+ *   - "_Archive"    → "Archive"
+ *   - "BCM11"       → "BCM11" (no prefix)
+ */
+function stripFolderPrefix(folderName: string): string {
+    // Pattern: digits/dots followed by underscore or space, OR lone underscore
+    // ^([\d.]+[_\s]|_) - one or more digits/dots then separator, or just underscore
+    return folderName.replace(/^([\d.]+[_\s]|_)/, "").trim();
+}
+
+/**
+ * Extract folder tag from a file path.
+ * Uses the immediate parent folder with prefix stripped.
+ */
+function getFolderTag(filePath: string): string {
+    const parts = filePath.split("/");
+
+    // If file is at root level, no folder tag
+    if (parts.length < 2) {
+        return "";
+    }
+
+    // Get immediate parent folder
+    const parentFolder = parts[parts.length - 2];
+    return stripFolderPrefix(parentFolder);
+}
+
 function isMarkdownFile(path: string): boolean {
     const ext = path.split(".").pop()?.toLowerCase() || "";
     return MARKDOWN_EXTENSIONS.includes(ext);
@@ -194,30 +229,34 @@ export class SyncManager {
     }
 
     private async syncMarkdownFile(file: TFile): Promise<number> {
-        const content = await this.app.vault.read(file);
+        const content   = await this.app.vault.read(file);
+        const folderTag = getFolderTag(file.path);
 
         const result = await this.chromaClient.syncMarkdown(
             file.path,
             content,
             this.settings.chunkByHeaders,
-            this.settings.maxChunkSize
+            this.settings.maxChunkSize,
+            folderTag
         );
 
-        this.log("Markdown synced", { path: file.path, chunks: result.chunks });
+        this.log("Markdown synced", { path: file.path, chunks: result.chunks, folderTag });
         return result.chunks;
     }
 
     private async syncPdfFile(file: TFile): Promise<number> {
-        const data = await this.app.vault.readBinary(file);
+        const data      = await this.app.vault.readBinary(file);
+        const folderTag = getFolderTag(file.path);
 
         const result = await this.chromaClient.syncPdf(
             file.path,
             data,
             1000,  // chunk_size
-            200    // chunk_overlap
+            200,   // chunk_overlap
+            folderTag
         );
 
-        this.log("PDF synced", { path: file.path, chunks: result.chunks });
+        this.log("PDF synced", { path: file.path, chunks: result.chunks, folderTag });
         return result.chunks;
     }
 

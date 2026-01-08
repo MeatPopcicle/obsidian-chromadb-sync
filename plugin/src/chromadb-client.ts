@@ -204,9 +204,10 @@ export class ChromaDBClient {
         filePath:       string,
         content:        string,
         chunkByHeaders: boolean = true,
-        maxChunkSize:   number = 2000
+        maxChunkSize:   number  = 2000,
+        folderTag?:     string
     ): Promise<SyncResponse> {
-        this.log("Syncing markdown", { filePath });
+        this.log("Syncing markdown", { filePath, folderTag });
 
         const response = await this.request("/sync/markdown", "POST", {
             collection:       this.collectionName,
@@ -214,6 +215,7 @@ export class ChromaDBClient {
             content:          content,
             chunk_by_headers: chunkByHeaders,
             max_chunk_size:   maxChunkSize,
+            folder_tag:       folderTag || "",
         });
 
         if (response.status !== 200) {
@@ -235,9 +237,10 @@ export class ChromaDBClient {
         filePath:     string,
         fileData:     ArrayBuffer,
         chunkSize:    number = 1000,
-        chunkOverlap: number = 200
+        chunkOverlap: number = 200,
+        folderTag?:   string
     ): Promise<SyncResponse> {
-        this.log("Syncing PDF", { filePath });
+        this.log("Syncing PDF", { filePath, folderTag });
 
         // Build form data
         const boundary = "----ObsidianSync" + Date.now();
@@ -266,6 +269,12 @@ export class ChromaDBClient {
         parts.push(`Content-Disposition: form-data; name="chunk_overlap"`);
         parts.push("");
         parts.push(String(chunkOverlap));
+
+        // Folder tag
+        parts.push(`--${boundary}`);
+        parts.push(`Content-Disposition: form-data; name="folder_tag"`);
+        parts.push("");
+        parts.push(folderTag || "");
 
         // Build the text portion
         const textPart = parts.join("\r\n") + "\r\n";
@@ -356,14 +365,21 @@ export class ChromaDBClient {
     // ─────────────────────────────────────────────────────────────────────────
 
     async query(
-        queryText: string,
-        nResults:  number = 5
+        queryText:  string,
+        nResults:   number = 5,
+        folderTag?: string
     ): Promise<QueryResult[]> {
-        const response = await this.request("/query", "POST", {
+        const body: Record<string, unknown> = {
             collection: this.collectionName,
             query:      queryText,
             top_k:      nResults,
-        });
+        };
+
+        if (folderTag) {
+            body.folder_tag = folderTag;
+        }
+
+        const response = await this.request("/query", "POST", body);
 
         if (response.status !== 200) {
             const err = response.text;
@@ -379,11 +395,12 @@ export class ChromaDBClient {
     // ─────────────────────────────────────────────────────────────────────────
 
     async synthesize(
-        queryText: string,
-        nResults:  number = 5,
-        model?:    string
+        queryText:  string,
+        nResults:   number = 5,
+        model?:     string,
+        folderTag?: string
     ): Promise<SynthesizeResponse> {
-        this.log("Synthesize query", { query: queryText, nResults, model });
+        this.log("Synthesize query", { query: queryText, nResults, model, folderTag });
 
         const body: Record<string, unknown> = {
             collection: this.collectionName,
@@ -393,6 +410,10 @@ export class ChromaDBClient {
 
         if (model) {
             body.model = model;
+        }
+
+        if (folderTag) {
+            body.folder_tag = folderTag;
         }
 
         const response = await this.request("/query/synthesize", "POST", body);

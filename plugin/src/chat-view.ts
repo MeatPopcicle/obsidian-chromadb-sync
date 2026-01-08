@@ -27,13 +27,15 @@ interface ChatMessage {
 // ─────────────────────────────────────────────────────────────────────────────
 
 export class ChromaDBView extends ItemView {
-    plugin:        ChromaDBSyncPlugin;
-    activeTab:     TabType = "search";
-    contentEl:     HTMLElement;
-    inputEl:       HTMLInputElement | null = null;
-    resultsEl:     HTMLElement | null = null;
-    chatMessages:  ChatMessage[] = [];
+    plugin:         ChromaDBSyncPlugin;
+    activeTab:      TabType = "search";
+    contentEl:      HTMLElement;
+    inputEl:        HTMLInputElement | null = null;
+    filterInputEl:  HTMLInputElement | null = null;
+    resultsEl:      HTMLElement | null = null;
+    chatMessages:   ChatMessage[] = [];
     synthesizeMode: boolean = false;
+    filterTag:      string = "";
 
     constructor(leaf: WorkspaceLeaf, plugin: ChromaDBSyncPlugin) {
         super(leaf);
@@ -166,6 +168,19 @@ export class ChromaDBView extends ItemView {
         // Input area
         const inputArea = wrapper.createEl("div", { cls: "chromadb-input-area" });
 
+        // Filter row
+        const filterRow = inputArea.createEl("div", { cls: "chromadb-filter-row" });
+        filterRow.createEl("span", { cls: "chromadb-filter-label", text: "Filter:" });
+        this.filterInputEl = filterRow.createEl("input", {
+            type:        "text",
+            placeholder: "Folder tag (e.g., BCM11)",
+            cls:         "chromadb-filter-input",
+            value:       this.filterTag,
+        });
+        this.filterInputEl.addEventListener("input", () => {
+            this.filterTag = this.filterInputEl?.value.trim() || "";
+        });
+
         // Synthesis toggle
         const toggleContainer = inputArea.createEl("div", { cls: "chromadb-toggle-row" });
         const toggleLabel = toggleContainer.createEl("label", { cls: "chromadb-toggle-label" });
@@ -215,12 +230,14 @@ export class ChromaDBView extends ItemView {
         });
 
         try {
+            const filterTag = this.filterTag || undefined;
+
             if (this.synthesizeMode) {
                 const model = this.plugin.settings.ollamaModel || undefined;
-                const result = await this.plugin.chromaClient.synthesize(query, 5, model);
+                const result = await this.plugin.chromaClient.synthesize(query, 5, model, filterTag);
                 this.renderSynthesizedResult(result);
             } else {
-                const results = await this.plugin.chromaClient.query(query, 10);
+                const results = await this.plugin.chromaClient.query(query, 10, filterTag);
                 this.renderSearchResults(results);
             }
         } catch (error) {
@@ -652,6 +669,28 @@ export class ChromaDBView extends ItemView {
             .chromadb-input-area {
                 padding: 8px 12px;
                 border-top: 1px solid var(--background-modifier-border);
+            }
+
+            .chromadb-filter-row {
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                margin-bottom: 8px;
+            }
+
+            .chromadb-filter-label {
+                font-size: 12px;
+                color: var(--text-muted);
+                white-space: nowrap;
+            }
+
+            .chromadb-filter-input {
+                flex: 1;
+                padding: 4px 8px;
+                border: 1px solid var(--background-modifier-border);
+                border-radius: 4px;
+                background: var(--background-primary);
+                font-size: 12px;
             }
 
             .chromadb-toggle-row {

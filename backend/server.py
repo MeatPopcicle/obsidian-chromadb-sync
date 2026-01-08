@@ -85,7 +85,8 @@ class SyncMarkdownRequest(BaseModel):
     file_path:        str
     content:          str
     chunk_by_headers: bool = True
-    max_chunk_size:   int = 2000
+    max_chunk_size:   int  = 2000
+    folder_tag:       str  = ""
 
 
 class SyncFileResponse(BaseModel):
@@ -99,6 +100,7 @@ class QueryRequest(BaseModel):
     collection: str
     query:      str
     top_k:      int = 5
+    folder_tag: Optional[str] = None  # Filter by folder tag
 
 
 class QueryResult(BaseModel):
@@ -336,6 +338,7 @@ async def sync_markdown(request: SyncMarkdownRequest):
                 "total_chunks":   len(parsed.chunks),
                 "header_path":    chunk.header_path,
                 "heading":        heading,  # For direct navigation
+                "folder_tag":     request.folder_tag,
                 "outgoing_links": ",".join(parsed.wikilinks),
                 "tags":           ",".join(parsed.tags),
                 "file_type":      "markdown",
@@ -379,6 +382,7 @@ async def sync_pdf(
     file:           UploadFile = File(...),
     chunk_size:     int = Form(1000),
     chunk_overlap:  int = Form(200),
+    folder_tag:     str = Form(""),
 ):
     """Sync a PDF file to ChromaDB."""
     logger.info(f"Syncing PDF: {file_path} to {collection}")
@@ -463,6 +467,7 @@ async def sync_pdf(
                 "total_chunks": len(pdf_chunks),
                 "page_start":   chunk.page_start,
                 "page_end":     chunk.page_end,
+                "folder_tag":   folder_tag,
                 "file_type":    "pdf",
                 "content_hash": content_hash,
             })
@@ -495,7 +500,7 @@ async def sync_pdf(
 @app.post("/query", response_model=QueryResponse)
 async def query_collection(request: QueryRequest):
     """Query a collection with semantic search."""
-    logger.info(f"Query: '{request.query}' in {request.collection}")
+    logger.info(f"Query: '{request.query}' in {request.collection}, folder_tag={request.folder_tag}")
 
     try:
         collection = chroma_client.get_collection(request.collection)
@@ -503,9 +508,15 @@ async def query_collection(request: QueryRequest):
         # Generate query embedding
         query_embedding = embedding_model.encode([request.query]).tolist()
 
+        # Build where clause if folder_tag filter provided
+        where_clause = None
+        if request.folder_tag:
+            where_clause = {"folder_tag": request.folder_tag}
+
         results = collection.query(
             query_embeddings=query_embedding,
             n_results=request.top_k,
+            where=where_clause,
             include=["documents", "metadatas", "distances"]
         )
 
@@ -534,6 +545,7 @@ class SynthesizeRequest(BaseModel):
     query:        str
     top_k:        int = 5
     model:        Optional[str] = None  # Override default Ollama model
+    folder_tag:   Optional[str] = None  # Filter by folder tag
 
 
 class SynthesizeResponse(BaseModel):
@@ -547,7 +559,7 @@ class SynthesizeResponse(BaseModel):
 @app.post("/query/synthesize", response_model=SynthesizeResponse)
 async def query_synthesize(request: SynthesizeRequest):
     """Query with LLM synthesis - RAG-style answer generation."""
-    logger.info(f"Synthesize query: '{request.query}' in {request.collection}")
+    logger.info(f"Synthesize query: '{request.query}' in {request.collection}, folder_tag={request.folder_tag}")
 
     model = request.model or OLLAMA_MODEL
 
@@ -559,9 +571,15 @@ async def query_synthesize(request: SynthesizeRequest):
 
         query_embedding = embedding_model.encode([request.query]).tolist()
 
+        # Build where clause if folder_tag filter provided
+        where_clause = None
+        if request.folder_tag:
+            where_clause = {"folder_tag": request.folder_tag}
+
         results = collection.query(
             query_embeddings=query_embedding,
             n_results=request.top_k,
+            where=where_clause,
             include=["documents", "metadatas", "distances"]
         )
 
