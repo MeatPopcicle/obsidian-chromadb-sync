@@ -1,0 +1,875 @@
+#!/usr/bin/env python3
+# ═══════════════════════════════════════════════════════════════════════════
+# Obsidian Sync Backend - FastAPI Server
+# ═══════════════════════════════════════════════════════════════════════════
+
+import os
+import hashlib
+import logging
+from typing import Optional
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, HTTPException, UploadFile, File, Form
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+import httpx
+
+import chromadb
+from sentence_transformers import SentenceTransformer
+
+from parser import parse_markdown, ParserOptions
+from ingestion import extract_pdf_text, chunk_text
+
+# ───────────────────────────────────────────────────────────────────────────────
+# Configuration
+# ───────────────────────────────────────────────────────────────────────────────
+
+CHROMADB_URL = os.getenv("CHROMADB_URL", "http://localhost:8000")
+OLLAMA_URL   = os.getenv("OLLAMA_URL", "http://localhost:11434")
+OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2:latest")
+LOG_LEVEL    = os.getenv("LOG_LEVEL", "INFO")
+
+logging.basicConfig(level=LOG_LEVEL)
+logger = logging.getLogger(__name__)
+
+# ───────────────────────────────────────────────────────────────────────────────
+# Global State
+# ───────────────────────────────────────────────────────────────────────────────
+
+chroma_client: chromadb.HttpClient = None
+embedding_model: SentenceTransformer = None
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Initialize connections on startup."""
+    global chroma_client, embedding_model
+
+    logger.info(f"Connecting to ChromaDB at {CHROMADB_URL}")
+    chroma_client = chromadb.HttpClient(
+        host=CHROMADB_URL.replace("http://", "").split(":")[0],
+        port=int(CHROMADB_URL.split(":")[-1])
+    )
+
+    logger.info("Loading embedding model...")
+    embedding_model = SentenceTransformer('all-MiniLM-L6-v2')
+    logger.info("Startup complete")
+
+    yield
+
+    logger.info("Shutting down")
+
+
+app = FastAPI(
+    title="Obsidian Sync Backend",
+    description="Ingestion and query API for Obsidian vault sync to ChromaDB",
+    version="0.1.0",
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# ───────────────────────────────────────────────────────────────────────────────
+# Request/Response Models
+# ───────────────────────────────────────────────────────────────────────────────
+
+class SyncMarkdownRequest(BaseModel):
+    collection:       str
+    file_path:        str
+    content:          str
+    chunk_by_headers: bool = True
+    max_chunk_size:   int = 2000
+
+
+class SyncFileResponse(BaseModel):
+    success:     bool
+    chunks:      int
+    collection:  str
+    file_path:   str
+
+
+class QueryRequest(BaseModel):
+    collection: str
+    query:      str
+    top_k:      int = 5
+
+
+class QueryResult(BaseModel):
+    id:         str
+    document:   str
+    distance:   float
+    metadata:   dict
+
+
+class QueryResponse(BaseModel):
+    results: list[QueryResult]
+
+
+class DeleteRequest(BaseModel):
+    collection: str
+    file_path:  str
+
+
+class CollectionInfo(BaseModel):
+    name:  str
+    count: int
+
+
+# ───────────────────────────────────────────────────────────────────────────────
+# Health Check
+# ───────────────────────────────────────────────────────────────────────────────
+
+@app.get("/health")
+async def health_check():
+    """Health check endpoint."""
+    try:
+        chroma_client.heartbeat()
+        return {"status": "healthy", "chromadb": "connected"}
+    except Exception as e:
+        logger.error(f"Health check failed: {e}")
+        return {"status": "unhealthy", "error": str(e)}
+
+
+# ───────────────────────────────────────────────────────────────────────────────
+# Collection Management
+# ───────────────────────────────────────────────────────────────────────────────
+
+@app.get("/collections", response_model=list[CollectionInfo])
+async def list_collections():
+    """List all collections with document counts."""
+    collections = chroma_client.list_collections()
+    result = []
+    for col in collections:
+        result.append(CollectionInfo(
+            name=col.name,
+            count=col.count()
+        ))
+    return result
+
+
+@app.post("/collections/{name}")
+async def create_collection(name: str):
+    """Create a new collection."""
+    try:
+        collection = chroma_client.get_or_create_collection(
+            name=name,
+            metadata={"hnsw:space": "cosine"}
+        )
+        return {"name": collection.name, "created": True}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.delete("/collections/{name}")
+async def delete_collection(name: str):
+    """Delete a collection."""
+    try:
+        chroma_client.delete_collection(name)
+        return {"deleted": True}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ───────────────────────────────────────────────────────────────────────────────
+# Content Hash Helpers
+# ───────────────────────────────────────────────────────────────────────────────
+
+def compute_content_hash(content: bytes | str) -> str:
+    """Compute SHA256 hash of content."""
+    if isinstance(content, str):
+        content = content.encode('utf-8')
+    return hashlib.sha256(content).hexdigest()
+
+
+def get_existing_hash(collection, file_path: str) -> Optional[str]:
+    """Get the content hash of an existing file in the collection."""
+    try:
+        results = collection.get(
+            where={"source": file_path},
+            limit=1,
+            include=["metadatas"]
+        )
+        if results["metadatas"] and len(results["metadatas"]) > 0:
+            return results["metadatas"][0].get("content_hash")
+    except Exception:
+        pass
+    return None
+
+
+# ───────────────────────────────────────────────────────────────────────────────
+# Markdown Sync
+# ───────────────────────────────────────────────────────────────────────────────
+
+@app.post("/sync/markdown", response_model=SyncFileResponse)
+async def sync_markdown(request: SyncMarkdownRequest):
+    """Sync a markdown file to ChromaDB."""
+    logger.info(f"Syncing markdown: {request.file_path} to {request.collection}")
+
+    try:
+        # ─────────────────────────────────────────────────────────────────
+        # Compute content hash
+        # ─────────────────────────────────────────────────────────────────
+        content_hash = compute_content_hash(request.content)
+
+        # ─────────────────────────────────────────────────────────────────
+        # Get or create collection
+        # ─────────────────────────────────────────────────────────────────
+        collection = chroma_client.get_or_create_collection(
+            name=request.collection,
+            metadata={"hnsw:space": "cosine"}
+        )
+
+        # ─────────────────────────────────────────────────────────────────
+        # Check if content has changed
+        # ─────────────────────────────────────────────────────────────────
+        existing_hash = get_existing_hash(collection, request.file_path)
+        if existing_hash == content_hash:
+            logger.info(f"Skipping {request.file_path} - content unchanged")
+            # Get existing chunk count for response
+            existing = collection.get(where={"source": request.file_path}, include=[])
+            return SyncFileResponse(
+                success=True,
+                chunks=len(existing["ids"]) if existing["ids"] else 0,
+                collection=request.collection,
+                file_path=request.file_path
+            )
+
+        # ─────────────────────────────────────────────────────────────────
+        # Parse markdown
+        # ─────────────────────────────────────────────────────────────────
+        options = ParserOptions(
+            chunk_by_headers=request.chunk_by_headers,
+            max_chunk_size=request.max_chunk_size
+        )
+        parsed = parse_markdown(request.content, options)
+
+        if not parsed.chunks:
+            return SyncFileResponse(
+                success=True,
+                chunks=0,
+                collection=request.collection,
+                file_path=request.file_path
+            )
+
+        # ─────────────────────────────────────────────────────────────────
+        # Delete existing chunks for this file
+        # ─────────────────────────────────────────────────────────────────
+        try:
+            collection.delete(where={"source": request.file_path})
+        except Exception:
+            pass  # File might not exist yet
+
+        # ─────────────────────────────────────────────────────────────────
+        # Generate embeddings and add chunks
+        # ─────────────────────────────────────────────────────────────────
+        documents = [c.content for c in parsed.chunks]
+        embeddings = embedding_model.encode(documents).tolist()
+
+        ids = [f"{request.file_path}_chunk_{i}" for i in range(len(documents))]
+        metadatas = []
+
+        for i, chunk in enumerate(parsed.chunks):
+            meta = {
+                "source":         request.file_path,
+                "filename":       request.file_path.split("/")[-1],
+                "chunk_index":    i,
+                "total_chunks":   len(parsed.chunks),
+                "header_path":    chunk.header_path,
+                "outgoing_links": ",".join(parsed.wikilinks),
+                "tags":           ",".join(parsed.tags),
+                "file_type":      "markdown",
+                "content_hash":   content_hash,
+            }
+            # Add frontmatter fields
+            for key, value in parsed.frontmatter.items():
+                if isinstance(value, (str, int, float, bool)):
+                    meta[f"fm_{key}"] = value
+            metadatas.append(meta)
+
+        collection.add(
+            ids=ids,
+            documents=documents,
+            embeddings=embeddings,
+            metadatas=metadatas
+        )
+
+        logger.info(f"Added {len(documents)} chunks for {request.file_path}")
+
+        return SyncFileResponse(
+            success=True,
+            chunks=len(documents),
+            collection=request.collection,
+            file_path=request.file_path
+        )
+
+    except Exception as e:
+        logger.error(f"Sync failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ───────────────────────────────────────────────────────────────────────────────
+# PDF Sync
+# ───────────────────────────────────────────────────────────────────────────────
+
+@app.post("/sync/pdf", response_model=SyncFileResponse)
+async def sync_pdf(
+    collection:     str = Form(...),
+    file_path:      str = Form(...),
+    file:           UploadFile = File(...),
+    chunk_size:     int = Form(1000),
+    chunk_overlap:  int = Form(200),
+):
+    """Sync a PDF file to ChromaDB."""
+    logger.info(f"Syncing PDF: {file_path} to {collection}")
+
+    try:
+        # ─────────────────────────────────────────────────────────────────
+        # Read PDF and compute hash
+        # ─────────────────────────────────────────────────────────────────
+        pdf_bytes = await file.read()
+        content_hash = compute_content_hash(pdf_bytes)
+
+        # ─────────────────────────────────────────────────────────────────
+        # Get or create collection
+        # ─────────────────────────────────────────────────────────────────
+        coll = chroma_client.get_or_create_collection(
+            name=collection,
+            metadata={"hnsw:space": "cosine"}
+        )
+
+        # ─────────────────────────────────────────────────────────────────
+        # Check if content has changed
+        # ─────────────────────────────────────────────────────────────────
+        existing_hash = get_existing_hash(coll, file_path)
+        if existing_hash == content_hash:
+            logger.info(f"Skipping {file_path} - content unchanged")
+            existing = coll.get(where={"source": file_path}, include=[])
+            return SyncFileResponse(
+                success=True,
+                chunks=len(existing["ids"]) if existing["ids"] else 0,
+                collection=collection,
+                file_path=file_path
+            )
+
+        # ─────────────────────────────────────────────────────────────────
+        # Extract text from PDF
+        # ─────────────────────────────────────────────────────────────────
+        text = extract_pdf_text(pdf_bytes)
+
+        if not text.strip():
+            return SyncFileResponse(
+                success=True,
+                chunks=0,
+                collection=collection,
+                file_path=file_path
+            )
+
+        # ─────────────────────────────────────────────────────────────────
+        # Chunk the text
+        # ─────────────────────────────────────────────────────────────────
+        chunks = chunk_text(text, chunk_size, chunk_overlap)
+
+        # ─────────────────────────────────────────────────────────────────
+        # Delete existing chunks for this file
+        # ─────────────────────────────────────────────────────────────────
+        try:
+            coll.delete(where={"source": file_path})
+        except Exception:
+            pass
+
+        # ─────────────────────────────────────────────────────────────────
+        # Generate embeddings and add chunks
+        # ─────────────────────────────────────────────────────────────────
+        embeddings = embedding_model.encode(chunks).tolist()
+
+        ids = [f"{file_path}_chunk_{i}" for i in range(len(chunks))]
+        metadatas = [{
+            "source":       file_path,
+            "filename":     file_path.split("/")[-1],
+            "chunk_index":  i,
+            "total_chunks": len(chunks),
+            "file_type":    "pdf",
+            "content_hash": content_hash,
+        } for i in range(len(chunks))]
+
+        coll.add(
+            ids=ids,
+            documents=chunks,
+            embeddings=embeddings,
+            metadatas=metadatas
+        )
+
+        logger.info(f"Added {len(chunks)} chunks for {file_path}")
+
+        return SyncFileResponse(
+            success=True,
+            chunks=len(chunks),
+            collection=collection,
+            file_path=file_path
+        )
+
+    except Exception as e:
+        logger.error(f"PDF sync failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ───────────────────────────────────────────────────────────────────────────────
+# Query
+# ───────────────────────────────────────────────────────────────────────────────
+
+@app.post("/query", response_model=QueryResponse)
+async def query_collection(request: QueryRequest):
+    """Query a collection with semantic search."""
+    logger.info(f"Query: '{request.query}' in {request.collection}")
+
+    try:
+        collection = chroma_client.get_collection(request.collection)
+
+        # Generate query embedding
+        query_embedding = embedding_model.encode([request.query]).tolist()
+
+        results = collection.query(
+            query_embeddings=query_embedding,
+            n_results=request.top_k,
+            include=["documents", "metadatas", "distances"]
+        )
+
+        query_results = []
+        for i in range(len(results["ids"][0])):
+            query_results.append(QueryResult(
+                id=results["ids"][0][i],
+                document=results["documents"][0][i],
+                distance=results["distances"][0][i],
+                metadata=results["metadatas"][0][i]
+            ))
+
+        return QueryResponse(results=query_results)
+
+    except Exception as e:
+        logger.error(f"Query failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ───────────────────────────────────────────────────────────────────────────────
+# Synthesized Query (LLM-powered RAG)
+# ───────────────────────────────────────────────────────────────────────────────
+
+class SynthesizeRequest(BaseModel):
+    collection:   str
+    query:        str
+    top_k:        int = 5
+    model:        Optional[str] = None  # Override default Ollama model
+
+
+class SynthesizeResponse(BaseModel):
+    query:        str
+    answer:       str
+    model:        str
+    sources:      list[dict]
+    token_count:  Optional[int] = None
+
+
+@app.post("/query/synthesize", response_model=SynthesizeResponse)
+async def query_synthesize(request: SynthesizeRequest):
+    """Query with LLM synthesis - RAG-style answer generation."""
+    logger.info(f"Synthesize query: '{request.query}' in {request.collection}")
+
+    model = request.model or OLLAMA_MODEL
+
+    try:
+        # ─────────────────────────────────────────────────────────────────────
+        # Step 1: Get relevant chunks from ChromaDB
+        # ─────────────────────────────────────────────────────────────────────
+        collection = chroma_client.get_collection(request.collection)
+
+        query_embedding = embedding_model.encode([request.query]).tolist()
+
+        results = collection.query(
+            query_embeddings=query_embedding,
+            n_results=request.top_k,
+            include=["documents", "metadatas", "distances"]
+        )
+
+        if not results["documents"] or not results["documents"][0]:
+            return SynthesizeResponse(
+                query=request.query,
+                answer="No relevant documents found in the collection.",
+                model=model,
+                sources=[],
+                token_count=None
+            )
+
+        # ─────────────────────────────────────────────────────────────────────
+        # Step 2: Format context for the LLM
+        # ─────────────────────────────────────────────────────────────────────
+        context_parts = []
+        sources = []
+
+        for i in range(len(results["documents"][0])):
+            doc      = results["documents"][0][i]
+            meta     = results["metadatas"][0][i]
+            distance = results["distances"][0][i]
+
+            source_info = {
+                "source":   meta.get("source", "unknown"),
+                "filename": meta.get("filename", "unknown"),
+                "distance": distance,
+            }
+            sources.append(source_info)
+
+            context_parts.append(
+                f"[Source: {meta.get('filename', 'unknown')}]\n{doc}"
+            )
+
+        context = "\n\n---\n\n".join(context_parts)
+
+        # ─────────────────────────────────────────────────────────────────────
+        # Step 3: Build prompt and call Ollama
+        # ─────────────────────────────────────────────────────────────────────
+        system_prompt = """You are a helpful assistant answering questions based on the provided context from a knowledge base.
+Use the information in the context to answer the user's question accurately and concisely.
+If the context doesn't contain enough information to fully answer the question, say so.
+Always cite which sources you used when providing information."""
+
+        user_prompt = f"""Context from knowledge base:
+
+{context}
+
+---
+
+Question: {request.query}
+
+Please provide a clear, concise answer based on the context above."""
+
+        ollama_payload = {
+            "model":  model,
+            "prompt": user_prompt,
+            "system": system_prompt,
+            "stream": False,
+            "options": {
+                "temperature": 0.3,
+                "top_p":       0.9,
+            }
+        }
+
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            response = await client.post(
+                f"{OLLAMA_URL}/api/generate",
+                json=ollama_payload
+            )
+            response.raise_for_status()
+            ollama_result = response.json()
+
+        answer      = ollama_result.get("response", "").strip()
+        token_count = ollama_result.get("eval_count")
+
+        logger.info(f"Synthesis complete, tokens: {token_count}")
+
+        return SynthesizeResponse(
+            query=request.query,
+            answer=answer,
+            model=model,
+            sources=sources,
+            token_count=token_count
+        )
+
+    except httpx.HTTPError as e:
+        logger.error(f"Ollama API error: {e}")
+        raise HTTPException(
+            status_code=502,
+            detail=f"Failed to reach Ollama at {OLLAMA_URL}: {str(e)}"
+        )
+    except Exception as e:
+        logger.error(f"Synthesize failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ───────────────────────────────────────────────────────────────────────────────
+# Graph Queries
+# ───────────────────────────────────────────────────────────────────────────────
+
+class GraphNode(BaseModel):
+    source:     str
+    filename:   str
+    chunk_count: int = 1
+
+
+class GraphResponse(BaseModel):
+    source:   str
+    nodes:    list[GraphNode]
+
+
+@app.get("/graph/outgoing/{collection}/{file_path:path}", response_model=GraphResponse)
+async def get_outgoing_links(collection: str, file_path: str):
+    """Get documents that this file links to (outgoing wikilinks)."""
+    logger.info(f"Graph outgoing: {file_path} in {collection}")
+
+    try:
+        coll = chroma_client.get_collection(collection)
+
+        # Get the file's metadata to find its outgoing links
+        results = coll.get(
+            where={"source": file_path},
+            limit=1,
+            include=["metadatas"]
+        )
+
+        if not results["metadatas"]:
+            return GraphResponse(source=file_path, nodes=[])
+
+        # Parse outgoing links from metadata
+        outgoing_links_str = results["metadatas"][0].get("outgoing_links", "")
+        if not outgoing_links_str:
+            return GraphResponse(source=file_path, nodes=[])
+
+        link_targets = [l.strip() for l in outgoing_links_str.split(",") if l.strip()]
+
+        # Find which of these targets exist in the collection
+        nodes = []
+        for target in link_targets:
+            # Wikilinks might be just filename or path - search for matches
+            target_results = coll.get(
+                where={"$or": [
+                    {"source": {"$eq": target}},
+                    {"source": {"$eq": f"{target}.md"}},
+                    {"filename": {"$eq": target}},
+                    {"filename": {"$eq": f"{target}.md"}},
+                ]},
+                limit=100,
+                include=["metadatas"]
+            )
+
+            if target_results["metadatas"]:
+                # Group by source file
+                sources = {}
+                for meta in target_results["metadatas"]:
+                    src = meta.get("source", "")
+                    if src:
+                        sources[src] = sources.get(src, 0) + 1
+
+                for src, count in sources.items():
+                    nodes.append(GraphNode(
+                        source=src,
+                        filename=src.split("/")[-1],
+                        chunk_count=count
+                    ))
+
+        return GraphResponse(source=file_path, nodes=nodes)
+
+    except Exception as e:
+        logger.error(f"Graph outgoing failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/graph/incoming/{collection}/{file_path:path}", response_model=GraphResponse)
+async def get_incoming_links(collection: str, file_path: str):
+    """Get documents that link to this file (backlinks)."""
+    logger.info(f"Graph incoming: {file_path} in {collection}")
+
+    try:
+        coll = chroma_client.get_collection(collection)
+
+        # Extract filename without extension for matching wikilinks
+        filename = file_path.split("/")[-1]
+        filename_no_ext = filename.rsplit(".", 1)[0] if "." in filename else filename
+
+        # Search for documents that have this file in their outgoing_links
+        # ChromaDB doesn't support LIKE, so we get all and filter
+        all_docs = coll.get(
+            include=["metadatas"],
+            limit=10000  # Reasonable limit
+        )
+
+        nodes = []
+        sources_seen = set()
+
+        for meta in all_docs["metadatas"]:
+            outgoing = meta.get("outgoing_links", "")
+            source = meta.get("source", "")
+
+            if not outgoing or not source or source == file_path:
+                continue
+
+            # Check if any outgoing link matches our file
+            links = [l.strip().lower() for l in outgoing.split(",")]
+            if (filename_no_ext.lower() in links or
+                filename.lower() in links or
+                file_path.lower() in links):
+
+                if source not in sources_seen:
+                    sources_seen.add(source)
+                    nodes.append(GraphNode(
+                        source=source,
+                        filename=source.split("/")[-1],
+                        chunk_count=1
+                    ))
+
+        return GraphResponse(source=file_path, nodes=nodes)
+
+    except Exception as e:
+        logger.error(f"Graph incoming failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/graph/related/{collection}/{file_path:path}")
+async def get_related_documents(collection: str, file_path: str, limit: int = 10):
+    """Get related documents combining links and semantic similarity."""
+    logger.info(f"Graph related: {file_path} in {collection}")
+
+    try:
+        coll = chroma_client.get_collection(collection)
+
+        # Get linked sources directly (simpler approach)
+        linked_sources = set()
+
+        # Outgoing links
+        logger.info("Getting outgoing links")
+        try:
+            out_results = coll.get(
+                where={"source": file_path},
+                limit=1,
+                include=["metadatas"]
+            )
+            if out_results and "metadatas" in out_results:
+                out_metas = out_results["metadatas"]
+                if out_metas and len(out_metas) > 0:
+                    out_links = out_metas[0].get("outgoing_links", "")
+                    if out_links:
+                        for link in out_links.split(","):
+                            link = link.strip()
+                            if link:
+                                linked_sources.add(link)
+        except Exception as out_err:
+            logger.warning(f"Outgoing links error: {out_err}")
+
+        logger.info(f"Found {len(linked_sources)} outgoing links")
+
+        # For now, skip incoming links check (simplify)
+        outgoing_count = len(linked_sources)
+        incoming_count = 0
+
+        # Get the file's content for semantic search
+        logger.info("Fetching file embeddings")
+        try:
+            file_results = coll.get(
+                where={"source": file_path},
+                limit=1,
+                include=["documents", "embeddings"]
+            )
+        except Exception as get_err:
+            logger.error(f"coll.get failed: {get_err}")
+            raise
+
+        logger.info(f"Got file_results type: {type(file_results)}")
+
+        semantic_results = []
+        try:
+            embeddings_list = file_results["embeddings"]
+        except Exception as emb_err:
+            logger.error(f"Getting embeddings failed: {emb_err}")
+            embeddings_list = None
+        logger.info(f"embeddings_list type: {type(embeddings_list)}")
+
+        # Convert to regular list if numpy array
+        if embeddings_list is not None and hasattr(embeddings_list, 'tolist'):
+            embeddings_list = embeddings_list.tolist()
+            logger.info("Converted embeddings to list")
+
+        has_embeddings = embeddings_list is not None and len(embeddings_list) > 0
+        logger.info(f"has_embeddings: {has_embeddings}")
+
+        if has_embeddings:
+            # Use first chunk's embedding for similarity search
+            first_embedding = embeddings_list[0]
+            if hasattr(first_embedding, 'tolist'):
+                first_embedding = first_embedding.tolist()
+
+            sem_results = coll.query(
+                query_embeddings=[first_embedding],
+                n_results=limit + len(linked_sources) + 1,
+                include=["metadatas", "distances"]
+            )
+
+            metadatas = sem_results.get("metadatas", [[]])
+            distances = sem_results.get("distances", [[]])
+
+            # Convert numpy arrays if needed
+            if hasattr(metadatas, 'tolist'):
+                metadatas = metadatas.tolist()
+            if hasattr(distances, 'tolist'):
+                distances = distances.tolist()
+
+            if metadatas is not None and len(metadatas) > 0 and len(metadatas[0]) > 0:
+                for i in range(len(metadatas[0])):
+                    meta = metadatas[0][i]
+                    src = meta.get("source", "")
+                    if src and src != file_path:
+                        dist = float(distances[0][i]) if (distances is not None and len(distances) > 0 and len(distances[0]) > i) else 0.0
+                        is_linked = bool(src in linked_sources)
+                        semantic_results.append({
+                            "source": src,
+                            "filename": src.split("/")[-1],
+                            "distance": dist,
+                            "linked": is_linked
+                        })
+
+        # Deduplicate
+        seen = set()
+        unique_results = []
+        for r in semantic_results:
+            if r["source"] not in seen:
+                seen.add(r["source"])
+                unique_results.append(r)
+
+        # Sort: linked documents first, then by distance
+        def sort_key(x):
+            linked_val = 0 if x["linked"] else 1
+            return (linked_val, x["distance"])
+
+        unique_results.sort(key=sort_key)
+
+        return {
+            "source": file_path,
+            "outgoing_count": outgoing_count,
+            "incoming_count": incoming_count,
+            "related": unique_results[:limit]
+        }
+
+    except Exception as e:
+        import traceback
+        logger.error(f"Graph related failed: {e}\n{traceback.format_exc()}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ───────────────────────────────────────────────────────────────────────────────
+# Delete
+# ───────────────────────────────────────────────────────────────────────────────
+
+@app.post("/delete")
+async def delete_file(request: DeleteRequest):
+    """Delete all chunks for a file from a collection."""
+    logger.info(f"Deleting {request.file_path} from {request.collection}")
+
+    try:
+        collection = chroma_client.get_collection(request.collection)
+        collection.delete(where={"source": request.file_path})
+        return {"deleted": True, "file_path": request.file_path}
+    except Exception as e:
+        logger.error(f"Delete failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ───────────────────────────────────────────────────────────────────────────────
+# Main
+# ───────────────────────────────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8002)

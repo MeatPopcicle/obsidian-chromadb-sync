@@ -1,12 +1,33 @@
 // ════════════════════════════════════════════════════════════════════════════
 // Sync Manager
+// Now uses backend API which handles parsing, chunking, and embeddings
 // ════════════════════════════════════════════════════════════════════════════
 
-import { App, TFile, TFolder } from "obsidian";
+import { App, TFile } from "obsidian";
 import type { ChromaDBSyncSettings } from "./settings";
-import { ChromaDBClient, ChunkMetadata } from "./chromadb-client";
-import { parseMarkdown, ParsedDocument } from "./parser";
+import { ChromaDBClient } from "./chromadb-client";
 import type { DebugLogger } from "./debug-logger";
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Supported file types
+// ─────────────────────────────────────────────────────────────────────────────
+
+const MARKDOWN_EXTENSIONS = ["md"];
+const PDF_EXTENSIONS      = ["pdf"];
+
+function isMarkdownFile(path: string): boolean {
+    const ext = path.split(".").pop()?.toLowerCase() || "";
+    return MARKDOWN_EXTENSIONS.includes(ext);
+}
+
+function isPdfFile(path: string): boolean {
+    const ext = path.split(".").pop()?.toLowerCase() || "";
+    return PDF_EXTENSIONS.includes(ext);
+}
+
+function isSupportedFile(path: string): boolean {
+    return isMarkdownFile(path) || isPdfFile(path);
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Sync Manager
@@ -19,6 +40,8 @@ export class SyncManager {
     private logger:       DebugLogger | null;
     private dirtyFiles:   Set<string> = new Set();
     private deletedFiles: Set<string> = new Set();
+    private cancelRequested: boolean = false;
+    private isSyncing:       boolean = false;
 
     constructor(app: App, settings: ChromaDBSyncSettings, chromaClient: ChromaDBClient, logger?: DebugLogger) {
         this.app          = app;
@@ -44,6 +67,9 @@ export class SyncManager {
     // ─────────────────────────────────────────────────────────────────────────
 
     markDirty(file: TFile): void {
+        if (!isSupportedFile(file.path)) {
+            return;
+        }
         if (this.shouldExclude(file.path)) {
             this.log("File excluded from dirty tracking", { path: file.path });
             return;
@@ -68,32 +94,42 @@ export class SyncManager {
     }
 
     // ─────────────────────────────────────────────────────────────────────────
+    // Sync Control
+    // ─────────────────────────────────────────────────────────────────────────
+
+    requestCancel(): void {
+        if (this.isSyncing) {
+            this.cancelRequested = true;
+            this.log("Cancel requested");
+        }
+    }
+
+    isCurrentlySyncing(): boolean {
+        return this.isSyncing;
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
     // Inclusion / Exclusion Logic
     // ─────────────────────────────────────────────────────────────────────────
 
-    /**
-     * Check if a file path should be included in sync.
-     * Public method for use by main plugin.
-     */
     isFileIncluded(path: string): boolean {
+        if (!isSupportedFile(path)) {
+            return false;
+        }
         return !this.shouldExclude(path);
     }
 
-    /**
-     * Get list of all files that would be synced with current settings.
-     * Used for dry run preview.
-     */
     getFilesToSync(): string[] {
-        const files = this.app.vault.getMarkdownFiles();
-        return files
-            .filter((file) => !this.shouldExclude(file.path))
+        const allFiles = this.app.vault.getFiles();
+        return allFiles
+            .filter((file) => isSupportedFile(file.path) && !this.shouldExclude(file.path))
             .map((file) => file.path)
             .sort();
     }
 
     private shouldExclude(path: string): boolean {
         // ─────────────────────────────────────────────────────────────────────
-        // Include folders check (whitelist) - if set, file must be in one
+        // Include folders check (whitelist)
         // ─────────────────────────────────────────────────────────────────────
         if (this.settings.includeFolders.length > 0) {
             let inIncludedFolder = false;
@@ -104,7 +140,7 @@ export class SyncManager {
                 }
             }
             if (!inIncludedFolder) {
-                return true;  // Not in any included folder = exclude
+                return true;
             }
         }
 
@@ -118,7 +154,7 @@ export class SyncManager {
         }
 
         // ─────────────────────────────────────────────────────────────────────
-        // Pattern exclusions (simple glob matching)
+        // Pattern exclusions
         // ─────────────────────────────────────────────────────────────────────
         for (const pattern of this.settings.excludePatterns) {
             if (this.matchesPattern(path, pattern)) {
@@ -130,8 +166,6 @@ export class SyncManager {
     }
 
     private matchesPattern(path: string, pattern: string): boolean {
-        // Convert simple glob to regex
-        // Supports: *, **, ?
         const regexPattern = pattern
             .replace(/\*\*/g, "<<<DOUBLESTAR>>>")
             .replace(/\*/g, "[^/]*")
@@ -146,52 +180,45 @@ export class SyncManager {
     // Sync Operations
     // ─────────────────────────────────────────────────────────────────────────
 
-    async syncFile(file: TFile): Promise<void> {
+    async syncFile(file: TFile): Promise<number> {
         this.log("Syncing file", { path: file.path });
 
+        if (isMarkdownFile(file.path)) {
+            return await this.syncMarkdownFile(file);
+        } else if (isPdfFile(file.path)) {
+            return await this.syncPdfFile(file);
+        }
+
+        this.log("Unsupported file type", { path: file.path });
+        return 0;
+    }
+
+    private async syncMarkdownFile(file: TFile): Promise<number> {
         const content = await this.app.vault.read(file);
-        const parsed  = parseMarkdown(content, {
-            chunkByHeaders: this.settings.chunkByHeaders,
-            maxChunkSize:   this.settings.maxChunkSize,
-        });
 
-        this.log("File parsed", {
-            path:       file.path,
-            chunks:     parsed.chunks.length,
-            wikilinks:  parsed.wikilinks.length,
-            tags:       parsed.tags.length,
-        });
+        const result = await this.chromaClient.syncMarkdown(
+            file.path,
+            content,
+            this.settings.chunkByHeaders,
+            this.settings.maxChunkSize
+        );
 
-        // Delete existing chunks for this file first
-        await this.chromaClient.deleteBySource(file.path);
+        this.log("Markdown synced", { path: file.path, chunks: result.chunks });
+        return result.chunks;
+    }
 
-        // Build chunks with metadata
-        const ids:       string[]        = [];
-        const documents: string[]        = [];
-        const metadatas: ChunkMetadata[] = [];
+    private async syncPdfFile(file: TFile): Promise<number> {
+        const data = await this.app.vault.readBinary(file);
 
-        const totalChunks = parsed.chunks.length;
+        const result = await this.chromaClient.syncPdf(
+            file.path,
+            data,
+            1000,  // chunk_size
+            200    // chunk_overlap
+        );
 
-        for (let i = 0; i < parsed.chunks.length; i++) {
-            const chunk = parsed.chunks[i];
-
-            // Skip empty chunks
-            if (!chunk.content.trim()) continue;
-
-            const id       = this.generateChunkId(file.path, i);
-            const metadata = this.buildMetadata(file, parsed, chunk, i, totalChunks);
-
-            ids.push(id);
-            documents.push(chunk.content);
-            metadatas.push(metadata);
-        }
-
-        if (ids.length > 0) {
-            await this.chromaClient.addDocuments(ids, documents, metadatas);
-            this.log("File synced to ChromaDB", { path: file.path, chunksAdded: ids.length });
-        } else {
-            this.log("No chunks to sync (file empty or all chunks empty)", { path: file.path });
-        }
+        this.log("PDF synced", { path: file.path, chunks: result.chunks });
+        return result.chunks;
     }
 
     async syncDirtyFiles(): Promise<number> {
@@ -204,7 +231,7 @@ export class SyncManager {
 
         // Handle deletions
         for (const path of this.deletedFiles) {
-            this.log("Deleting from ChromaDB", { path });
+            this.log("Deleting from backend", { path });
             await this.chromaClient.deleteBySource(path);
             syncedCount++;
         }
@@ -223,99 +250,74 @@ export class SyncManager {
         return syncedCount;
     }
 
-    async syncAllFiles(): Promise<number> {
-        const files = this.app.vault.getMarkdownFiles();
-        const filesToSync = files.filter((file) => this.isFileIncluded(file.path));
+    async syncAllFiles(
+        onProgress?: (current: number, total: number, fileName: string) => void
+    ): Promise<number> {
+        if (this.isSyncing) {
+            this.log("Sync already in progress");
+            return 0;
+        }
+
+        this.isSyncing = true;
+        this.cancelRequested = false;
+
+        const allFiles    = this.app.vault.getFiles();
+        const filesToSync = allFiles.filter((file) => this.isFileIncluded(file.path));
+        const totalFiles  = filesToSync.length;
 
         this.log("Starting full sync", {
-            totalFiles:   files.length,
-            filesToSync:  filesToSync.length,
-            excluded:     files.length - filesToSync.length,
+            totalFiles:  allFiles.length,
+            filesToSync: totalFiles,
+            excluded:    allFiles.length - totalFiles,
         });
 
-        let syncedCount = 0;
-
-        // Process in batches to avoid overwhelming the server
+        let syncedCount  = 0;
+        let chunksTotal  = 0;
         const BATCH_SIZE = 10;
 
-        for (let i = 0; i < filesToSync.length; i += BATCH_SIZE) {
-            const batch = filesToSync.slice(i, i + BATCH_SIZE);
-            this.log("Processing batch", { batchStart: i, batchSize: batch.length });
+        try {
+            for (let i = 0; i < filesToSync.length; i += BATCH_SIZE) {
+                // Check for cancellation
+                if (this.cancelRequested) {
+                    this.log("Sync cancelled by user", { syncedCount, totalFiles });
+                    break;
+                }
 
-            for (const file of batch) {
-                try {
-                    await this.syncFile(file);
-                    syncedCount++;
-                } catch (error) {
-                    this.logger?.error(`Failed to sync ${file.path}`, error);
+                const batch = filesToSync.slice(i, i + BATCH_SIZE);
+                this.log("Processing batch", { batchStart: i, batchSize: batch.length });
+
+                for (const file of batch) {
+                    if (this.cancelRequested) break;
+
+                    try {
+                        onProgress?.(syncedCount + 1, totalFiles, file.name);
+                        const chunks = await this.syncFile(file);
+                        chunksTotal += chunks;
+                        syncedCount++;
+                    } catch (error) {
+                        this.logger?.error(`Failed to sync ${file.path}`, error);
+                        syncedCount++;  // Still count it to keep progress moving
+                    }
+                }
+
+                // Small delay between batches
+                if (i + BATCH_SIZE < filesToSync.length && !this.cancelRequested) {
+                    await this.delay(100);
                 }
             }
-
-            // Small delay between batches
-            if (i + BATCH_SIZE < filesToSync.length) {
-                await this.delay(100);
-            }
+        } finally {
+            this.isSyncing = false;
+            this.cancelRequested = false;
         }
 
         this.clearDirty();
-        this.log("Full sync complete", { syncedCount });
+        this.log("Full sync complete", { syncedCount, chunksTotal, cancelled: this.cancelRequested });
         return syncedCount;
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // Metadata Building
-    // ─────────────────────────────────────────────────────────────────────────
-
-    private buildMetadata(
-        file:        TFile,
-        parsed:      ParsedDocument,
-        chunk:       { content: string; headerPath: string; chunkIndex: number },
-        index:       number,
-        totalChunks: number
-    ): ChunkMetadata {
-        const metadata: ChunkMetadata = {
-            source:         file.path,
-            filename:       file.basename,
-            chunk_index:    index,
-            total_chunks:   totalChunks,
-            header_path:    chunk.headerPath,
-            outgoing_links: JSON.stringify(parsed.wikilinks),
-            tags:           JSON.stringify(parsed.tags),
-        };
-
-        // Add frontmatter fields (ChromaDB only supports primitive types)
-        if (this.settings.includeFrontmatter) {
-            for (const [key, value] of Object.entries(parsed.frontmatter)) {
-                if (this.isValidMetadataValue(value)) {
-                    // Prefix frontmatter keys to avoid collisions
-                    metadata[`fm_${key}`] = value as string | number | boolean;
-                } else if (Array.isArray(value)) {
-                    // Store arrays as JSON strings
-                    metadata[`fm_${key}`] = JSON.stringify(value);
-                }
-            }
-        }
-
-        return metadata;
-    }
-
-    private isValidMetadataValue(value: unknown): boolean {
-        return (
-            typeof value === "string" ||
-            typeof value === "number" ||
-            typeof value === "boolean"
-        );
     }
 
     // ─────────────────────────────────────────────────────────────────────────
     // Utilities
     // ─────────────────────────────────────────────────────────────────────────
-
-    private generateChunkId(path: string, chunkIndex: number): string {
-        // Create a deterministic ID from path and chunk index
-        const sanitized = path.replace(/[^a-zA-Z0-9_/-]/g, "_");
-        return `${sanitized}_chunk_${chunkIndex}`;
-    }
 
     private delay(ms: number): Promise<void> {
         return new Promise((resolve) => setTimeout(resolve, ms));

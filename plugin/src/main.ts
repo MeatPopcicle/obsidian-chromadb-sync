@@ -114,6 +114,27 @@ export default class ChromaDBSyncPlugin extends Plugin {
             },
         });
 
+        this.addCommand({
+            id:   "search-chromadb",
+            name: "Search vault (semantic)",
+            callback: async () => {
+                new SearchModal(this.app, this).open();
+            },
+        });
+
+        this.addCommand({
+            id:   "stop-sync",
+            name: "Stop current sync",
+            callback: () => {
+                if (this.syncManager.isCurrentlySyncing()) {
+                    this.syncManager.requestCancel();
+                    new Notice("Stopping sync...");
+                } else {
+                    new Notice("No sync in progress");
+                }
+            },
+        });
+
         // ─────────────────────────────────────────────────────────────────────
         // Settings tab
         // ─────────────────────────────────────────────────────────────────────
@@ -266,14 +287,19 @@ export default class ChromaDBSyncPlugin extends Plugin {
             return;
         }
 
-        new Notice(`Starting full vault sync (${preview.length} files)...`);
+        new Notice(`Syncing ${preview.length} files...`);
         try {
-            const count = await this.syncManager.syncAllFiles();
-            new Notice(`Full sync complete: ${count} files`);
+            const count = await this.syncManager.syncAllFiles((current, total, fileName) => {
+                if (this.statusBarItem) {
+                    this.statusBarItem.setText(`Syncing ${current}/${total}: ${fileName}`);
+                }
+            });
+            new Notice(`Sync complete: ${count} files`);
             this.updateStatusBar();
         } catch (error) {
-            new Notice(`Full sync failed: ${error.message}`);
-            console.error("ChromaDB full sync error:", error);
+            new Notice(`Sync failed: ${error.message}`);
+            console.error("ChromaDB sync error:", error);
+            this.updateStatusBar();
         }
     }
 
@@ -445,6 +471,269 @@ class DryRunModal extends Modal {
                     this.close();
                 })
             );
+    }
+
+    onClose() {
+        const { contentEl } = this;
+        contentEl.empty();
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// Search Modal
+// ════════════════════════════════════════════════════════════════════════════
+
+class SearchModal extends Modal {
+    plugin:          ChromaDBSyncPlugin;
+    resultsEl:       HTMLElement;
+    searchInput:     HTMLInputElement;
+    synthesizeMode:  boolean = false;
+
+    constructor(app: App, plugin: ChromaDBSyncPlugin) {
+        super(app);
+        this.plugin = plugin;
+    }
+
+    onOpen() {
+        const { contentEl } = this;
+        contentEl.addClass("chromadb-search-modal");
+
+        contentEl.createEl("h2", { text: "Search Vault (Semantic)" });
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Search Input
+        // ─────────────────────────────────────────────────────────────────────
+        const searchContainer = contentEl.createEl("div", { cls: "chromadb-search-container" });
+
+        this.searchInput = searchContainer.createEl("input", {
+            type:        "text",
+            placeholder: "Enter search query...",
+            cls:         "chromadb-search-input",
+        });
+        this.searchInput.style.width = "100%";
+        this.searchInput.style.padding = "8px";
+        this.searchInput.style.marginBottom = "12px";
+
+        this.searchInput.addEventListener("keydown", async (e) => {
+            if (e.key === "Enter") {
+                await this.performSearch();
+            }
+        });
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Controls Row: Synthesize toggle + Search button
+        // ─────────────────────────────────────────────────────────────────────
+        new Setting(contentEl)
+            .setName("Use AI synthesis")
+            .setDesc("Generate an answer using Ollama LLM")
+            .addToggle((toggle) =>
+                toggle.setValue(this.synthesizeMode).onChange((value) => {
+                    this.synthesizeMode = value;
+                })
+            )
+            .addButton((btn) =>
+                btn.setButtonText("Search").onClick(async () => {
+                    await this.performSearch();
+                })
+            );
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Results Container
+        // ─────────────────────────────────────────────────────────────────────
+        this.resultsEl = contentEl.createEl("div", { cls: "chromadb-results" });
+        this.resultsEl.style.maxHeight = "400px";
+        this.resultsEl.style.overflowY = "auto";
+
+        // Focus on input
+        this.searchInput.focus();
+    }
+
+    async performSearch() {
+        const query = this.searchInput.value.trim();
+        if (!query) {
+            return;
+        }
+
+        this.resultsEl.empty();
+
+        if (this.synthesizeMode) {
+            await this.performSynthesizedSearch(query);
+        } else {
+            await this.performRawSearch(query);
+        }
+    }
+
+    async performSynthesizedSearch(query: string) {
+        this.resultsEl.createEl("div", {
+            text: "Generating answer with AI...",
+            cls:  "chromadb-loading",
+        });
+
+        try {
+            const result = await this.plugin.chromaClient.synthesize(query, 5);
+            this.resultsEl.empty();
+
+            // ─────────────────────────────────────────────────────────────────
+            // Answer section
+            // ─────────────────────────────────────────────────────────────────
+            const answerContainer = this.resultsEl.createEl("div", { cls: "chromadb-answer-container" });
+            answerContainer.style.padding = "12px";
+            answerContainer.style.marginBottom = "12px";
+            answerContainer.style.borderRadius = "6px";
+            answerContainer.style.backgroundColor = "var(--background-secondary)";
+            answerContainer.style.border = "1px solid var(--background-modifier-border)";
+
+            const answerHeader = answerContainer.createEl("div", { cls: "chromadb-answer-header" });
+            answerHeader.style.fontWeight = "bold";
+            answerHeader.style.marginBottom = "8px";
+            answerHeader.style.color = "var(--text-accent)";
+            answerHeader.setText(`AI Answer (${result.model})`);
+
+            const answerText = answerContainer.createEl("div", { cls: "chromadb-answer-text" });
+            answerText.style.whiteSpace = "pre-wrap";
+            answerText.style.lineHeight = "1.5";
+            answerText.setText(result.answer);
+
+            if (result.token_count) {
+                const tokenInfo = answerContainer.createEl("div", { cls: "chromadb-token-info" });
+                tokenInfo.style.marginTop = "8px";
+                tokenInfo.style.fontSize = "0.8em";
+                tokenInfo.style.color = "var(--text-muted)";
+                tokenInfo.setText(`Tokens: ${result.token_count}`);
+            }
+
+            // ─────────────────────────────────────────────────────────────────
+            // Sources section
+            // ─────────────────────────────────────────────────────────────────
+            if (result.sources.length > 0) {
+                const sourcesHeader = this.resultsEl.createEl("div", { cls: "chromadb-sources-header" });
+                sourcesHeader.style.fontWeight = "bold";
+                sourcesHeader.style.marginBottom = "8px";
+                sourcesHeader.setText("Sources:");
+
+                for (const source of result.sources) {
+                    const sourceEl = this.resultsEl.createEl("div", { cls: "chromadb-source-item" });
+                    sourceEl.style.padding = "6px 8px";
+                    sourceEl.style.marginBottom = "4px";
+                    sourceEl.style.borderRadius = "4px";
+                    sourceEl.style.backgroundColor = "var(--background-secondary)";
+                    sourceEl.style.cursor = "pointer";
+                    sourceEl.style.display = "flex";
+                    sourceEl.style.justifyContent = "space-between";
+
+                    const nameEl = sourceEl.createEl("span");
+                    nameEl.setText(source.filename);
+
+                    const scoreEl = sourceEl.createEl("span");
+                    scoreEl.style.color = "var(--text-muted)";
+                    scoreEl.style.fontSize = "0.85em";
+                    scoreEl.setText(`${(1 - source.distance).toFixed(3)}`);
+
+                    // Click to open file
+                    sourceEl.addEventListener("click", async () => {
+                        const file = this.app.vault.getAbstractFileByPath(source.source);
+                        if (file instanceof TFile) {
+                            await this.app.workspace.getLeaf().openFile(file);
+                            this.close();
+                        } else {
+                            new Notice(`File not found: ${source.source}`);
+                        }
+                    });
+
+                    sourceEl.addEventListener("mouseenter", () => {
+                        sourceEl.style.backgroundColor = "var(--background-modifier-hover)";
+                    });
+                    sourceEl.addEventListener("mouseleave", () => {
+                        sourceEl.style.backgroundColor = "var(--background-secondary)";
+                    });
+                }
+            }
+        } catch (error) {
+            this.resultsEl.empty();
+            this.resultsEl.createEl("div", {
+                text: `Synthesis failed: ${error.message}`,
+                cls:  "chromadb-error",
+                attr: { style: "color: var(--text-error);" },
+            });
+        }
+    }
+
+    async performRawSearch(query: string) {
+        this.resultsEl.createEl("div", { text: "Searching...", cls: "chromadb-loading" });
+
+        try {
+            const results = await this.plugin.chromaClient.query(query, 10);
+            this.resultsEl.empty();
+
+            if (results.length === 0) {
+                this.resultsEl.createEl("div", {
+                    text: "No results found",
+                    cls:  "chromadb-no-results",
+                });
+                return;
+            }
+
+            for (const result of results) {
+                const resultEl = this.resultsEl.createEl("div", { cls: "chromadb-result-item" });
+                resultEl.style.padding = "8px";
+                resultEl.style.marginBottom = "8px";
+                resultEl.style.borderRadius = "4px";
+                resultEl.style.backgroundColor = "var(--background-secondary)";
+                resultEl.style.cursor = "pointer";
+
+                // Source file path
+                const source = (result.metadata?.source as string) || "Unknown source";
+                const sourceEl = resultEl.createEl("div", {
+                    text: source,
+                    cls:  "chromadb-result-source",
+                });
+                sourceEl.style.fontWeight = "bold";
+                sourceEl.style.marginBottom = "4px";
+
+                // Distance score
+                const scoreEl = resultEl.createEl("div", {
+                    text: `Relevance: ${(1 - result.distance).toFixed(3)}`,
+                    cls:  "chromadb-result-score",
+                });
+                scoreEl.style.fontSize = "0.8em";
+                scoreEl.style.color = "var(--text-muted)";
+
+                // Content preview
+                const preview = result.document.substring(0, 200) + (result.document.length > 200 ? "..." : "");
+                const previewEl = resultEl.createEl("div", {
+                    text: preview,
+                    cls:  "chromadb-result-preview",
+                });
+                previewEl.style.fontSize = "0.9em";
+                previewEl.style.marginTop = "4px";
+
+                // Click to open file
+                resultEl.addEventListener("click", async () => {
+                    const file = this.app.vault.getAbstractFileByPath(source);
+                    if (file instanceof TFile) {
+                        await this.app.workspace.getLeaf().openFile(file);
+                        this.close();
+                    } else {
+                        new Notice(`File not found: ${source}`);
+                    }
+                });
+
+                // Hover effect
+                resultEl.addEventListener("mouseenter", () => {
+                    resultEl.style.backgroundColor = "var(--background-modifier-hover)";
+                });
+                resultEl.addEventListener("mouseleave", () => {
+                    resultEl.style.backgroundColor = "var(--background-secondary)";
+                });
+            }
+        } catch (error) {
+            this.resultsEl.empty();
+            this.resultsEl.createEl("div", {
+                text:  `Search failed: ${error.message}`,
+                cls:   "chromadb-error",
+                attr:  { style: "color: var(--text-error);" },
+            });
+        }
     }
 
     onClose() {

@@ -29,7 +29,7 @@ export interface ChromaDBSyncSettings {
 export const DEFAULT_SETTINGS: ChromaDBSyncSettings = {
     syncEnabled:           false,  // OFF by default - must explicitly enable
     debugEnabled:          true,   // ON by default during development
-    chromaDbUrl:           "http://10.10.10.136:8001",
+    chromaDbUrl:           "http://10.10.10.136:8002",
     collectionName:        "",     // Empty = will use vault name
     enablePeriodicSync:    false,  // OFF by default
     syncIntervalMinutes:   15,
@@ -108,11 +108,11 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
         containerEl.createEl("h2", { text: "Connection" });
 
         new Setting(containerEl)
-            .setName("ChromaDB URL")
-            .setDesc("URL of your ChromaDB server (e.g., http://10.10.10.136:8001)")
+            .setName("Backend URL")
+            .setDesc("URL of the obsidian-sync backend API (e.g., http://10.10.10.136:8002)")
             .addText((text) =>
                 text
-                    .setPlaceholder("http://localhost:8000")
+                    .setPlaceholder("http://localhost:8002")
                     .setValue(this.plugin.settings.chromaDbUrl)
                     .onChange(async (value) => {
                         this.plugin.settings.chromaDbUrl = value;
@@ -287,7 +287,7 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
 
         new Setting(containerEl)
             .setName("Test connection")
-            .setDesc("Verify ChromaDB server is reachable")
+            .setDesc("Verify backend server is reachable")
             .addButton((btn) =>
                 btn.setButtonText("Test").onClick(async () => {
                     try {
@@ -313,8 +313,8 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
             );
 
         new Setting(containerEl)
-            .setName("Full sync")
-            .setDesc("Re-sync entire vault (may take a while for large vaults)")
+            .setName("Sync included folders")
+            .setDesc("Sync all files in configured include folders (or entire vault if none specified)")
             .addButton((btn) =>
                 btn.setButtonText("Sync All").onClick(async () => {
                     if (!this.plugin.settings.syncEnabled) {

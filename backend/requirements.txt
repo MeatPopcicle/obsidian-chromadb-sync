@@ -1,0 +1,24 @@
+# ═══════════════════════════════════════════════════════════════════════════
+# Obsidian Sync Backend Dependencies
+# ═══════════════════════════════════════════════════════════════════════════
+
+# API Framework
+fastapi>=0.109.0
+uvicorn[standard]>=0.27.0
+pydantic>=2.0.0
+
+# ChromaDB Client
+chromadb>=0.4.0
+
+# Embeddings
+sentence-transformers>=2.2.0
+
+# PDF Processing
+pdfplumber>=0.10.0
+
+# Markdown Processing
+pyyaml>=6.0
+
+# Utilities
+python-multipart>=0.0.6
+httpx>=0.26.0

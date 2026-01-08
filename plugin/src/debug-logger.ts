@@ -122,9 +122,8 @@ export class DebugLogger {
     }
 
     private getPluginDir(): string {
-        // @ts-ignore - accessing internal property
-        const basePath = this.plugin.app.vault.adapter.basePath;
-        return `${basePath}/.obsidian/plugins/chromadb-sync`;
+        // Obsidian adapter uses paths relative to vault root
+        return `.obsidian/plugins/chromadb-sync`;
     }
 
     // ─────────────────────────────────────────────────────────────────────────

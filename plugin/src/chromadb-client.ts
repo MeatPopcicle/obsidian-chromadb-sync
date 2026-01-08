@@ -1,6 +1,6 @@
 // ════════════════════════════════════════════════════════════════════════════
-// ChromaDB HTTP Client (v2 API)
-// Uses Obsidian's requestUrl to bypass CORS restrictions
+// Backend API Client
+// Communicates with obsidian-sync backend (which handles ChromaDB, embeddings)
 // ════════════════════════════════════════════════════════════════════════════
 
 import { requestUrl, RequestUrlParam, RequestUrlResponse } from "obsidian";
@@ -11,68 +11,76 @@ import type { DebugLogger } from "./debug-logger";
 // Types
 // ─────────────────────────────────────────────────────────────────────────────
 
-export interface ChunkMetadata {
-    source:          string;
-    filename:        string;
-    chunk_index:     number;
-    total_chunks:    number;
-    header_path:     string;
-    outgoing_links:  string;  // JSON array as string (ChromaDB metadata limitation)
-    tags:            string;  // JSON array as string
-    [key: string]:   string | number | boolean;  // Frontmatter fields
+export interface SyncResponse {
+    success:    boolean;
+    chunks:     number;
+    collection: string;
+    file_path:  string;
 }
 
-interface ChromaCollection {
+export interface QueryResult {
     id:       string;
-    name:     string;
+    document: string;
+    distance: number;
     metadata: Record<string, unknown>;
 }
 
+export interface CollectionInfo {
+    name:  string;
+    count: number;
+}
+
+export interface SynthesizeSource {
+    source:   string;
+    filename: string;
+    distance: number;
+}
+
+export interface SynthesizeResponse {
+    query:       string;
+    answer:      string;
+    model:       string;
+    sources:     SynthesizeSource[];
+    token_count: number | null;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
-// ChromaDB Client (v2 API)
+// Backend Client
 // ─────────────────────────────────────────────────────────────────────────────
 
 export class ChromaDBClient {
-    private baseUrl:        string;
+    private backendUrl:     string;
     private collectionName: string;
-    private collectionId:   string | null = null;
     private logger:         DebugLogger | null;
 
-    // v2 API paths
-    private tenant:   string = "default_tenant";
-    private database: string = "default_database";
-
     constructor(settings: ChromaDBSyncSettings, logger?: DebugLogger) {
-        this.baseUrl        = settings.chromaDbUrl.replace(/\/$/, "");
+        this.backendUrl     = settings.chromaDbUrl.replace(/\/$/, "");
         this.collectionName = settings.collectionName;
         this.logger         = logger || null;
-        this.log("ChromaDBClient initialized (v2 API)", { baseUrl: this.baseUrl, collection: this.collectionName });
+        this.log("BackendClient initialized", { backendUrl: this.backendUrl, collection: this.collectionName });
     }
 
     private log(message: string, data?: unknown): void {
         if (this.logger) {
-            this.logger.debug(`[ChromaDB] ${message}`, data);
+            this.logger.debug(`[Backend] ${message}`, data);
         }
     }
 
-    private get collectionsPath(): string {
-        return `${this.baseUrl}/api/v2/tenants/${this.tenant}/databases/${this.database}/collections`;
-    }
-
     // ─────────────────────────────────────────────────────────────────────────
-    // HTTP Helper - uses Obsidian's requestUrl to bypass CORS
+    // HTTP Helper
     // ─────────────────────────────────────────────────────────────────────────
 
     private async request(
-        url:     string,
-        method:  string = "GET",
-        body?:   unknown
+        endpoint: string,
+        method:   string = "GET",
+        body?:    unknown
     ): Promise<RequestUrlResponse> {
+        const url = `${this.backendUrl}${endpoint}`;
         const params: RequestUrlParam = {
             url,
             method,
             headers: { "Content-Type": "application/json" },
-            throw:   false,  // Don't throw on non-2xx, we'll handle it
+            throw:   false,
         };
 
         if (body) {
@@ -92,10 +100,9 @@ export class ChromaDBClient {
     }
 
     updateSettings(settings: ChromaDBSyncSettings): void {
-        this.baseUrl        = settings.chromaDbUrl.replace(/\/$/, "");
+        this.backendUrl     = settings.chromaDbUrl.replace(/\/$/, "");
         this.collectionName = settings.collectionName;
-        this.collectionId   = null;  // Reset cached ID
-        this.log("Settings updated", { baseUrl: this.baseUrl, collection: this.collectionName });
+        this.log("Settings updated", { backendUrl: this.backendUrl, collection: this.collectionName });
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -103,16 +110,21 @@ export class ChromaDBClient {
     // ─────────────────────────────────────────────────────────────────────────
 
     async testConnection(): Promise<boolean> {
-        const url = `${this.baseUrl}/api/v2/heartbeat`;
-        this.log("Testing connection", { url });
+        this.log("Testing connection");
 
         try {
-            const response = await this.request(url);
+            const response = await this.request("/health");
             if (response.status !== 200) {
                 this.logger?.error("Connection test failed", { status: response.status, body: response.text });
-                throw new Error(`ChromaDB not reachable: ${response.status}`);
+                throw new Error(`Backend not reachable: ${response.status}`);
             }
-            this.log("Connection test successful", { response: response.json });
+
+            const data = response.json as { status: string; chromadb: string };
+            if (data.status !== "healthy") {
+                throw new Error(`Backend unhealthy: ${data.status}`);
+            }
+
+            this.log("Connection test successful", { response: data });
             return true;
         } catch (error) {
             this.logger?.error("Connection test exception", { error: String(error) });
@@ -125,200 +137,282 @@ export class ChromaDBClient {
     // ─────────────────────────────────────────────────────────────────────────
 
     async ensureCollection(): Promise<string> {
-        if (this.collectionId) {
-            return this.collectionId;
-        }
-
         this.log("Ensuring collection exists", { name: this.collectionName });
 
-        // Try to get existing collection by listing all
-        try {
-            const response = await this.request(this.collectionsPath);
-            if (response.status === 200) {
-                const collections = response.json as ChromaCollection[];
-                const existing = collections.find(c => c.name === this.collectionName);
-                if (existing) {
-                    this.collectionId = existing.id;
-                    this.log("Found existing collection", { id: this.collectionId });
-                    return this.collectionId;
-                }
-            }
-        } catch (e) {
-            this.logger?.error("Error listing collections", { error: String(e) });
-        }
+        const response = await this.request(`/collections/${this.collectionName}`, "POST");
 
-        // Create collection
-        this.log("Creating new collection", { name: this.collectionName });
-        const createResponse = await this.request(this.collectionsPath, "POST", {
-            name:     this.collectionName,
-            metadata: { "hnsw:space": "cosine" },
-        });
-
-        if (createResponse.status !== 200 && createResponse.status !== 201) {
-            const err = createResponse.text;
-            this.logger?.error("Failed to create collection", { status: createResponse.status, error: err });
+        if (response.status !== 200 && response.status !== 201) {
+            const err = response.text;
+            this.logger?.error("Failed to create collection", { status: response.status, error: err });
             throw new Error(`Failed to create collection: ${err}`);
         }
 
-        const data = createResponse.json as ChromaCollection;
-        this.collectionId = data.id;
-        this.log("Collection created", { id: this.collectionId });
-        return this.collectionId;
+        this.log("Collection ensured", { name: this.collectionName });
+        return this.collectionName;
     }
 
     async deleteCollection(): Promise<void> {
         this.log("Deleting collection", { name: this.collectionName });
 
-        const response = await this.request(
-            `${this.collectionsPath}/${this.collectionName}`,
-            "DELETE"
-        );
+        const response = await this.request(`/collections/${this.collectionName}`, "DELETE");
 
         if (response.status !== 200 && response.status !== 404) {
             throw new Error(`Failed to delete collection: ${response.status}`);
         }
 
-        this.collectionId = null;
         this.log("Collection deleted");
     }
 
     async getCollectionCount(): Promise<number> {
-        const collectionId = await this.ensureCollection();
-        const response = await this.request(
-            `${this.collectionsPath}/${collectionId}/count`
-        );
+        const response = await this.request("/collections");
 
         if (response.status !== 200) {
             return 0;
         }
 
-        return response.json as number;
+        const collections = response.json as CollectionInfo[];
+        const collection = collections.find(c => c.name === this.collectionName);
+        return collection?.count || 0;
+    }
+
+    async listCollections(): Promise<CollectionInfo[]> {
+        const response = await this.request("/collections");
+
+        if (response.status !== 200) {
+            return [];
+        }
+
+        return response.json as CollectionInfo[];
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // Document Operations
+    // Markdown Sync
     // ─────────────────────────────────────────────────────────────────────────
 
-    async addDocuments(
-        ids:       string[],
-        documents: string[],
-        metadatas: ChunkMetadata[]
-    ): Promise<void> {
-        if (ids.length === 0) return;
+    async syncMarkdown(
+        filePath:       string,
+        content:        string,
+        chunkByHeaders: boolean = true,
+        maxChunkSize:   number = 2000
+    ): Promise<SyncResponse> {
+        this.log("Syncing markdown", { filePath });
 
-        const collectionId = await this.ensureCollection();
-        this.log("Adding documents", { count: ids.length, collectionId });
-
-        const response = await this.request(
-            `${this.collectionsPath}/${collectionId}/add`,
-            "POST",
-            { ids, documents, metadatas }
-        );
-
-        if (response.status !== 200 && response.status !== 201) {
-            const err = response.text;
-            this.logger?.error("Failed to add documents", { status: response.status, error: err });
-            throw new Error(`Failed to add documents: ${err}`);
-        }
-
-        this.log("Documents added successfully");
-    }
-
-    async upsertDocuments(
-        ids:       string[],
-        documents: string[],
-        metadatas: ChunkMetadata[]
-    ): Promise<void> {
-        if (ids.length === 0) return;
-
-        const collectionId = await this.ensureCollection();
-        this.log("Upserting documents", { count: ids.length });
-
-        const response = await this.request(
-            `${this.collectionsPath}/${collectionId}/upsert`,
-            "POST",
-            { ids, documents, metadatas }
-        );
-
-        if (response.status !== 200 && response.status !== 201) {
-            const err = response.text;
-            this.logger?.error("Failed to upsert documents", { status: response.status, error: err });
-            throw new Error(`Failed to upsert documents: ${err}`);
-        }
-    }
-
-    async deleteBySource(sourcePath: string): Promise<void> {
-        const collectionId = await this.ensureCollection();
-        this.log("Deleting by source", { sourcePath });
-
-        const response = await this.request(
-            `${this.collectionsPath}/${collectionId}/delete`,
-            "POST",
-            { where: { source: sourcePath } }
-        );
+        const response = await this.request("/sync/markdown", "POST", {
+            collection:       this.collectionName,
+            file_path:        filePath,
+            content:          content,
+            chunk_by_headers: chunkByHeaders,
+            max_chunk_size:   maxChunkSize,
+        });
 
         if (response.status !== 200) {
             const err = response.text;
-            // Don't throw on "not found" - the file might not have been synced yet
+            this.logger?.error("Markdown sync failed", { status: response.status, error: err });
+            throw new Error(`Markdown sync failed: ${err}`);
+        }
+
+        const result = response.json as SyncResponse;
+        this.log("Markdown synced", { chunks: result.chunks });
+        return result;
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // PDF Sync (via FormData - requires special handling)
+    // ─────────────────────────────────────────────────────────────────────────
+
+    async syncPdf(
+        filePath:     string,
+        fileData:     ArrayBuffer,
+        chunkSize:    number = 1000,
+        chunkOverlap: number = 200
+    ): Promise<SyncResponse> {
+        this.log("Syncing PDF", { filePath });
+
+        // Build form data
+        const boundary = "----ObsidianSync" + Date.now();
+        const parts: string[] = [];
+
+        // Collection field
+        parts.push(`--${boundary}`);
+        parts.push(`Content-Disposition: form-data; name="collection"`);
+        parts.push("");
+        parts.push(this.collectionName);
+
+        // File path field
+        parts.push(`--${boundary}`);
+        parts.push(`Content-Disposition: form-data; name="file_path"`);
+        parts.push("");
+        parts.push(filePath);
+
+        // Chunk size
+        parts.push(`--${boundary}`);
+        parts.push(`Content-Disposition: form-data; name="chunk_size"`);
+        parts.push("");
+        parts.push(String(chunkSize));
+
+        // Chunk overlap
+        parts.push(`--${boundary}`);
+        parts.push(`Content-Disposition: form-data; name="chunk_overlap"`);
+        parts.push("");
+        parts.push(String(chunkOverlap));
+
+        // Build the text portion
+        const textPart = parts.join("\r\n") + "\r\n";
+
+        // File field header
+        const fileHeader = [
+            `--${boundary}`,
+            `Content-Disposition: form-data; name="file"; filename="${filePath.split("/").pop()}"`,
+            `Content-Type: application/pdf`,
+            "",
+            ""
+        ].join("\r\n");
+
+        // Closing boundary
+        const closingBoundary = `\r\n--${boundary}--\r\n`;
+
+        // Combine all parts as ArrayBuffer
+        const textEncoder = new TextEncoder();
+        const textPartBytes    = textEncoder.encode(textPart);
+        const fileHeaderBytes  = textEncoder.encode(fileHeader);
+        const closingBytes     = textEncoder.encode(closingBoundary);
+        const fileBytes        = new Uint8Array(fileData);
+
+        const totalLength = textPartBytes.length + fileHeaderBytes.length + fileBytes.length + closingBytes.length;
+        const combined    = new Uint8Array(totalLength);
+
+        let offset = 0;
+        combined.set(textPartBytes, offset);
+        offset += textPartBytes.length;
+        combined.set(fileHeaderBytes, offset);
+        offset += fileHeaderBytes.length;
+        combined.set(fileBytes, offset);
+        offset += fileBytes.length;
+        combined.set(closingBytes, offset);
+
+        const url = `${this.backendUrl}/sync/pdf`;
+        const params: RequestUrlParam = {
+            url,
+            method:      "POST",
+            headers:     { "Content-Type": `multipart/form-data; boundary=${boundary}` },
+            body:        combined.buffer,
+            throw:       false,
+        };
+
+        try {
+            const response = await requestUrl(params);
+
+            if (response.status !== 200) {
+                const err = response.text;
+                this.logger?.error("PDF sync failed", { status: response.status, error: err });
+                throw new Error(`PDF sync failed: ${err}`);
+            }
+
+            const result = response.json as SyncResponse;
+            this.log("PDF synced", { chunks: result.chunks });
+            return result;
+        } catch (error) {
+            this.logger?.error("PDF sync exception", { error: String(error) });
+            throw error;
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Delete
+    // ─────────────────────────────────────────────────────────────────────────
+
+    async deleteBySource(sourcePath: string): Promise<void> {
+        this.log("Deleting by source", { sourcePath });
+
+        const response = await this.request("/delete", "POST", {
+            collection: this.collectionName,
+            file_path:  sourcePath,
+        });
+
+        if (response.status !== 200) {
+            const err = response.text;
             if (!err.includes("not found")) {
                 this.logger?.error("Failed to delete by source", { status: response.status, error: err });
                 throw new Error(`Failed to delete documents: ${err}`);
             }
         }
-    }
 
-    async deleteByIds(ids: string[]): Promise<void> {
-        if (ids.length === 0) return;
-
-        const collectionId = await this.ensureCollection();
-
-        const response = await this.request(
-            `${this.collectionsPath}/${collectionId}/delete`,
-            "POST",
-            { ids }
-        );
-
-        if (response.status !== 200) {
-            const err = response.text;
-            throw new Error(`Failed to delete by IDs: ${err}`);
-        }
+        this.log("Deleted by source", { sourcePath });
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // Query (for debugging/testing)
+    // Query
     // ─────────────────────────────────────────────────────────────────────────
 
     async query(
         queryText: string,
         nResults:  number = 5
-    ): Promise<{ ids: string[]; documents: string[]; distances: number[] }> {
-        const collectionId = await this.ensureCollection();
-
-        const response = await this.request(
-            `${this.collectionsPath}/${collectionId}/query`,
-            "POST",
-            {
-                query_texts: [queryText],
-                n_results:   nResults,
-                include:     ["documents", "distances"],
-            }
-        );
+    ): Promise<QueryResult[]> {
+        const response = await this.request("/query", "POST", {
+            collection: this.collectionName,
+            query:      queryText,
+            top_k:      nResults,
+        });
 
         if (response.status !== 200) {
             const err = response.text;
             throw new Error(`Query failed: ${err}`);
         }
 
-        const data = response.json as {
-            ids:       string[][];
-            documents: string[][];
-            distances: number[][];
+        const data = response.json as { results: QueryResult[] };
+        return data.results;
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Synthesized Query (LLM RAG)
+    // ─────────────────────────────────────────────────────────────────────────
+
+    async synthesize(
+        queryText: string,
+        nResults:  number = 5,
+        model?:    string
+    ): Promise<SynthesizeResponse> {
+        this.log("Synthesize query", { query: queryText, nResults, model });
+
+        const body: Record<string, unknown> = {
+            collection: this.collectionName,
+            query:      queryText,
+            top_k:      nResults,
         };
 
-        return {
-            ids:       data.ids[0] || [],
-            documents: data.documents[0] || [],
-            distances: data.distances[0] || [],
-        };
+        if (model) {
+            body.model = model;
+        }
+
+        const response = await this.request("/query/synthesize", "POST", body);
+
+        if (response.status !== 200) {
+            const err = response.text;
+            this.logger?.error("Synthesize failed", { status: response.status, error: err });
+            throw new Error(`Synthesize failed: ${err}`);
+        }
+
+        const result = response.json as SynthesizeResponse;
+        this.log("Synthesize complete", { tokens: result.token_count });
+        return result;
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Legacy compatibility methods (for sync-manager)
+    // ─────────────────────────────────────────────────────────────────────────
+
+    // These are no longer needed since backend handles parsing/embedding,
+    // but kept for interface compatibility during migration
+
+    async addDocuments(): Promise<void> {
+        throw new Error("Use syncMarkdown() or syncPdf() instead");
+    }
+
+    async upsertDocuments(): Promise<void> {
+        throw new Error("Use syncMarkdown() or syncPdf() instead");
+    }
+
+    async deleteByIds(): Promise<void> {
+        throw new Error("Use deleteBySource() instead");
     }
 }
