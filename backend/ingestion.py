@@ -6,9 +6,27 @@
 
 import io
 import re
+from dataclasses import dataclass
 from typing import Optional
 
 import pdfplumber
+
+
+# ───────────────────────────────────────────────────────────────────────────────
+# Types
+# ───────────────────────────────────────────────────────────────────────────────
+
+@dataclass
+class PageText:
+    page_num: int  # 1-indexed page number
+    text:     str
+
+
+@dataclass
+class PdfChunk:
+    text:       str
+    page_start: int  # First page this chunk appears on (1-indexed)
+    page_end:   int  # Last page this chunk appears on (1-indexed)
 
 
 # ───────────────────────────────────────────────────────────────────────────────
@@ -35,6 +53,27 @@ def extract_pdf_text(pdf_bytes: bytes) -> str:
                 text_parts.append(page_text)
 
     return "\n\n".join(text_parts)
+
+
+def extract_pdf_pages(pdf_bytes: bytes) -> list[PageText]:
+    """Extract text content from a PDF file with page numbers.
+
+    Args:
+        pdf_bytes: Raw bytes of the PDF file
+
+    Returns:
+        List of PageText objects with page numbers (1-indexed)
+    """
+    pages = []
+
+    with pdfplumber.open(io.BytesIO(pdf_bytes)) as pdf:
+        for i, page in enumerate(pdf.pages):
+            page_text = page.extract_text()
+            if page_text:
+                page_text = clean_pdf_text(page_text)
+                pages.append(PageText(page_num=i + 1, text=page_text))
+
+    return pages
 
 
 def clean_pdf_text(text: str) -> str:
@@ -198,3 +237,113 @@ def get_overlap_text(text: str, overlap_size: int) -> str:
         overlap = overlap[first_space + 1:]
 
     return overlap.strip()
+
+
+# ───────────────────────────────────────────────────────────────────────────────
+# Page-Aware Chunking
+# ───────────────────────────────────────────────────────────────────────────────
+
+def chunk_pdf_with_pages(
+    pages:         list[PageText],
+    chunk_size:    int = 1000,
+    chunk_overlap: int = 200
+) -> list[PdfChunk]:
+    """Split PDF pages into chunks while tracking page numbers.
+
+    Args:
+        pages:         List of PageText objects from extract_pdf_pages
+        chunk_size:    Target size for each chunk in characters
+        chunk_overlap: Number of characters to overlap between chunks
+
+    Returns:
+        List of PdfChunk objects with page range information
+    """
+    if not pages:
+        return []
+
+    chunks = []
+    current_text = ""
+    current_page_start = pages[0].page_num
+    current_page_end = pages[0].page_num
+
+    for page in pages:
+        page_text = page.text.strip()
+        if not page_text:
+            continue
+
+        # ─────────────────────────────────────────────────────────────────
+        # Check if adding this page exceeds chunk size
+        # ─────────────────────────────────────────────────────────────────
+        if len(current_text) + len(page_text) + 2 > chunk_size:
+            # Save current chunk if exists
+            if current_text:
+                chunks.append(PdfChunk(
+                    text=current_text.strip(),
+                    page_start=current_page_start,
+                    page_end=current_page_end
+                ))
+
+            # Start new chunk with overlap
+            overlap = get_overlap_text(current_text, chunk_overlap)
+            current_text = overlap + ("\n\n" if overlap else "") + page_text
+            current_page_start = page.page_num
+            current_page_end = page.page_num
+        else:
+            # Add to current chunk
+            current_text += ("\n\n" if current_text else "") + page_text
+            current_page_end = page.page_num
+
+    # Don't forget the last chunk
+    if current_text.strip():
+        chunks.append(PdfChunk(
+            text=current_text.strip(),
+            page_start=current_page_start,
+            page_end=current_page_end
+        ))
+
+    # ─────────────────────────────────────────────────────────────────────
+    # Handle chunks that are still too large (split within page)
+    # ─────────────────────────────────────────────────────────────────────
+    final_chunks = []
+    for chunk in chunks:
+        if len(chunk.text) <= chunk_size:
+            final_chunks.append(chunk)
+        else:
+            # Split large chunk while preserving page info
+            sub_texts = split_large_text(chunk.text, chunk_size, chunk_overlap)
+            for sub_text in sub_texts:
+                final_chunks.append(PdfChunk(
+                    text=sub_text,
+                    page_start=chunk.page_start,
+                    page_end=chunk.page_end
+                ))
+
+    return final_chunks
+
+
+def split_large_text(
+    text:          str,
+    chunk_size:    int,
+    chunk_overlap: int
+) -> list[str]:
+    """Split large text into smaller chunks with overlap."""
+    if len(text) <= chunk_size:
+        return [text]
+
+    chunks = []
+    sentences = split_into_sentences(text)
+    current = ""
+
+    for sentence in sentences:
+        if len(current) + len(sentence) + 1 > chunk_size:
+            if current:
+                chunks.append(current.strip())
+                current = get_overlap_text(current, chunk_overlap)
+            current += (" " if current else "") + sentence
+        else:
+            current += (" " if current else "") + sentence
+
+    if current.strip():
+        chunks.append(current.strip())
+
+    return chunks

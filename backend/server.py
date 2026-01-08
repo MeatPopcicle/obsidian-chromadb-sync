@@ -18,7 +18,7 @@ import chromadb
 from sentence_transformers import SentenceTransformer
 
 from parser import parse_markdown, ParserOptions
-from ingestion import extract_pdf_text, chunk_text
+from ingestion import extract_pdf_pages, chunk_pdf_with_pages
 
 # ───────────────────────────────────────────────────────────────────────────────
 # Configuration
@@ -322,12 +322,20 @@ async def sync_markdown(request: SyncMarkdownRequest):
         metadatas = []
 
         for i, chunk in enumerate(parsed.chunks):
+            # Extract the heading anchor for navigation
+            # header_path is like "Header 1 > Subheader 2" - get the last one
+            heading = ""
+            if chunk.header_path:
+                parts = chunk.header_path.split(" > ")
+                heading = parts[-1] if parts else ""
+
             meta = {
                 "source":         request.file_path,
                 "filename":       request.file_path.split("/")[-1],
                 "chunk_index":    i,
                 "total_chunks":   len(parsed.chunks),
                 "header_path":    chunk.header_path,
+                "heading":        heading,  # For direct navigation
                 "outgoing_links": ",".join(parsed.wikilinks),
                 "tags":           ",".join(parsed.tags),
                 "file_type":      "markdown",
@@ -405,11 +413,11 @@ async def sync_pdf(
             )
 
         # ─────────────────────────────────────────────────────────────────
-        # Extract text from PDF
+        # Extract text from PDF with page numbers
         # ─────────────────────────────────────────────────────────────────
-        text = extract_pdf_text(pdf_bytes)
+        pages = extract_pdf_pages(pdf_bytes)
 
-        if not text.strip():
+        if not pages:
             return SyncFileResponse(
                 success=True,
                 chunks=0,
@@ -418,9 +426,17 @@ async def sync_pdf(
             )
 
         # ─────────────────────────────────────────────────────────────────
-        # Chunk the text
+        # Chunk with page tracking
         # ─────────────────────────────────────────────────────────────────
-        chunks = chunk_text(text, chunk_size, chunk_overlap)
+        pdf_chunks = chunk_pdf_with_pages(pages, chunk_size, chunk_overlap)
+
+        if not pdf_chunks:
+            return SyncFileResponse(
+                success=True,
+                chunks=0,
+                collection=collection,
+                file_path=file_path
+            )
 
         # ─────────────────────────────────────────────────────────────────
         # Delete existing chunks for this file
@@ -433,30 +449,36 @@ async def sync_pdf(
         # ─────────────────────────────────────────────────────────────────
         # Generate embeddings and add chunks
         # ─────────────────────────────────────────────────────────────────
-        embeddings = embedding_model.encode(chunks).tolist()
+        documents = [c.text for c in pdf_chunks]
+        embeddings = embedding_model.encode(documents).tolist()
 
-        ids = [f"{file_path}_chunk_{i}" for i in range(len(chunks))]
-        metadatas = [{
-            "source":       file_path,
-            "filename":     file_path.split("/")[-1],
-            "chunk_index":  i,
-            "total_chunks": len(chunks),
-            "file_type":    "pdf",
-            "content_hash": content_hash,
-        } for i in range(len(chunks))]
+        ids = [f"{file_path}_chunk_{i}" for i in range(len(pdf_chunks))]
+        metadatas = []
+
+        for i, chunk in enumerate(pdf_chunks):
+            metadatas.append({
+                "source":       file_path,
+                "filename":     file_path.split("/")[-1],
+                "chunk_index":  i,
+                "total_chunks": len(pdf_chunks),
+                "page_start":   chunk.page_start,
+                "page_end":     chunk.page_end,
+                "file_type":    "pdf",
+                "content_hash": content_hash,
+            })
 
         coll.add(
             ids=ids,
-            documents=chunks,
+            documents=documents,
             embeddings=embeddings,
             metadatas=metadatas
         )
 
-        logger.info(f"Added {len(chunks)} chunks for {file_path}")
+        logger.info(f"Added {len(pdf_chunks)} chunks for {file_path}")
 
         return SyncFileResponse(
             success=True,
-            chunks=len(chunks),
+            chunks=len(pdf_chunks),
             collection=collection,
             file_path=file_path
         )

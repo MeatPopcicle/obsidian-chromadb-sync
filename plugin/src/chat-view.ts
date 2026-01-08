@@ -247,7 +247,15 @@ export class ChromaDBView extends ItemView {
         for (const result of results) {
             const item = this.resultsEl.createEl("div", { cls: "chromadb-result-item" });
 
-            const source = (result.metadata?.source as string) || "Unknown";
+            const source   = (result.metadata?.source as string) || "Unknown";
+            const fileType = (result.metadata?.file_type as string) || "markdown";
+            const heading  = (result.metadata?.heading as string) || "";
+            const pageStart = result.metadata?.page_start as number | undefined;
+            const pageEnd   = result.metadata?.page_end as number | undefined;
+
+            // ─────────────────────────────────────────────────────────────
+            // Header row with filename and score
+            // ─────────────────────────────────────────────────────────────
             const header = item.createEl("div", { cls: "chromadb-result-header" });
             header.createEl("span", { cls: "chromadb-result-source", text: source.split("/").pop() });
             header.createEl("span", {
@@ -255,17 +263,72 @@ export class ChromaDBView extends ItemView {
                 text: `${(1 - result.distance).toFixed(3)}`,
             });
 
+            // ─────────────────────────────────────────────────────────────
+            // Section info (heading for markdown, page for PDF)
+            // ─────────────────────────────────────────────────────────────
+            if (heading) {
+                const sectionEl = item.createEl("div", { cls: "chromadb-result-section" });
+                sectionEl.createEl("span", { cls: "chromadb-section-icon", text: "§" });
+                sectionEl.createEl("span", { text: heading });
+            } else if (fileType === "pdf" && pageStart !== undefined) {
+                const pageInfo = pageStart === pageEnd
+                    ? `Page ${pageStart}`
+                    : `Pages ${pageStart}–${pageEnd}`;
+                const sectionEl = item.createEl("div", { cls: "chromadb-result-section" });
+                sectionEl.createEl("span", { cls: "chromadb-section-icon", text: "📄" });
+                sectionEl.createEl("span", { text: pageInfo });
+            }
+
+            // ─────────────────────────────────────────────────────────────
+            // Content preview
+            // ─────────────────────────────────────────────────────────────
             const preview = result.document.substring(0, 150) + (result.document.length > 150 ? "..." : "");
             item.createEl("div", { cls: "chromadb-result-preview", text: preview });
 
+            // ─────────────────────────────────────────────────────────────
+            // Click handler with section navigation
+            // ─────────────────────────────────────────────────────────────
             item.addEventListener("click", async () => {
-                const file = this.app.vault.getAbstractFileByPath(source);
-                if (file instanceof TFile) {
-                    await this.app.workspace.getLeaf(false).openFile(file);
-                } else {
-                    new Notice(`File not found: ${source}`);
-                }
+                await this.navigateToResult(source, fileType, heading, pageStart);
             });
+        }
+    }
+
+    private async navigateToResult(
+        source:    string,
+        fileType:  string,
+        heading?:  string,
+        pageStart?: number
+    ): Promise<void> {
+        const file = this.app.vault.getAbstractFileByPath(source);
+
+        if (!(file instanceof TFile)) {
+            new Notice(`File not found: ${source}`);
+            return;
+        }
+
+        // ─────────────────────────────────────────────────────────────────
+        // Navigate based on file type
+        // ─────────────────────────────────────────────────────────────────
+        if (fileType === "pdf" && pageStart !== undefined) {
+            // PDF: Open with page parameter
+            // Obsidian supports opening PDFs to specific pages via subpath
+            const leaf = this.app.workspace.getLeaf(false);
+            await leaf.openFile(file, {
+                eState: { page: pageStart }
+            });
+        } else if (heading) {
+            // Markdown: Navigate to heading using subpath
+            // Use openLinkText which handles heading navigation
+            await this.app.workspace.openLinkText(
+                `${source}#${heading}`,
+                "",
+                false
+            );
+        } else {
+            // Fallback: Just open the file
+            const leaf = this.app.workspace.getLeaf(false);
+            await leaf.openFile(file);
         }
     }
 
@@ -665,6 +728,19 @@ export class ChromaDBView extends ItemView {
             .chromadb-result-score {
                 color: var(--text-muted);
                 font-size: 12px;
+            }
+
+            .chromadb-result-section {
+                display: flex;
+                align-items: center;
+                gap: 4px;
+                font-size: 12px;
+                color: var(--text-accent);
+                margin-bottom: 4px;
+            }
+
+            .chromadb-section-icon {
+                opacity: 0.7;
             }
 
             .chromadb-result-preview {
