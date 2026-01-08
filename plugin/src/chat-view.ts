@@ -33,13 +33,13 @@ const activityLog: ActivityEntry[] = [];
 const MAX_ACTIVITY_ENTRIES = 15;
 
 export function logActivity(type: ActivityEntry["type"], message: string): void {
-    activityLog.unshift({
+    activityLog.push({
         timestamp: Date.now(),
         type,
         message,
     });
     if (activityLog.length > MAX_ACTIVITY_ENTRIES) {
-        activityLog.pop();
+        activityLog.shift();
     }
 }
 
@@ -594,14 +594,15 @@ export class ChromaDBView extends ItemView {
 
         const wrapper = this.contentEl.createEl("div", { cls: "chromadb-sync-wrapper" });
 
-        // Status section
+        // ─────────────────────────────────────────────────────────────────────
+        // Status section (top bar)
+        // ─────────────────────────────────────────────────────────────────────
         const statusSection = wrapper.createEl("div", { cls: "chromadb-sync-status" });
 
         const syncEnabled = this.plugin.settings.syncEnabled;
         const isSyncing   = this.plugin.syncManager.isCurrentlySyncing();
         const dirtyCount  = this.plugin.syncManager.getDirtyCount();
 
-        // Status indicator
         const statusRow = statusSection.createEl("div", { cls: "chromadb-status-row" });
         statusRow.createEl("span", {
             cls: `chromadb-status-dot ${isSyncing ? "syncing" : syncEnabled ? "enabled" : "disabled"}`,
@@ -614,7 +615,6 @@ export class ChromaDBView extends ItemView {
                     : "Sync disabled",
         });
 
-        // Pending count
         if (dirtyCount > 0) {
             statusSection.createEl("div", {
                 cls:  "chromadb-pending-count",
@@ -622,10 +622,11 @@ export class ChromaDBView extends ItemView {
             });
         }
 
-        // Actions
+        // ─────────────────────────────────────────────────────────────────────
+        // Actions section
+        // ─────────────────────────────────────────────────────────────────────
         const actionsSection = wrapper.createEl("div", { cls: "chromadb-sync-actions" });
 
-        // Sync Modified button
         const syncModifiedBtn = actionsSection.createEl("button", {
             cls:  "chromadb-action-btn",
             text: "Sync Modified",
@@ -643,7 +644,6 @@ export class ChromaDBView extends ItemView {
             }
         });
 
-        // Sync All button
         const syncAllBtn = actionsSection.createEl("button", {
             cls:  "chromadb-action-btn",
             text: "Sync All",
@@ -661,7 +661,6 @@ export class ChromaDBView extends ItemView {
             }
         });
 
-        // Stop button - always visible, disabled when not syncing
         const stopBtn = actionsSection.createEl("button", {
             cls:  "chromadb-action-btn chromadb-action-btn-warning",
             text: "Stop Sync",
@@ -673,36 +672,21 @@ export class ChromaDBView extends ItemView {
             new Notice("Stopping sync...");
         });
 
-        // Collection info
-        const infoSection = wrapper.createEl("div", { cls: "chromadb-sync-info" });
-        infoSection.createEl("div", {
-            cls:  "chromadb-info-label",
-            text: `Collection: ${this.plugin.getCollectionName()}`,
+        // ─────────────────────────────────────────────────────────────────────
+        // Scrollable content area
+        // ─────────────────────────────────────────────────────────────────────
+        const scrollArea = wrapper.createEl("div", { cls: "chromadb-sync-scroll" });
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Activity log section
+        // ─────────────────────────────────────────────────────────────────────
+        const activitySection = scrollArea.createEl("div", { cls: "chromadb-activity-section" });
+        activitySection.createEl("div", {
+            cls:  "chromadb-section-header",
+            text: "Recent Activity",
         });
 
-        // Fetch and display chunk count (only when not syncing to avoid spam)
-        if (!isSyncing) {
-            this.plugin.chromaClient.getCollectionCount().then((count) => {
-                // Check element still exists before updating
-                if (infoSection.isConnected) {
-                    infoSection.createEl("div", {
-                        cls:  "chromadb-info-label",
-                        text: `Indexed chunks: ${count}`,
-                    });
-                }
-            }).catch(() => {
-                // Ignore errors
-            });
-        }
-
-        // Activity log section
         if (activityLog.length > 0) {
-            const activitySection = wrapper.createEl("div", { cls: "chromadb-activity-section" });
-            activitySection.createEl("div", {
-                cls:  "chromadb-activity-header",
-                text: "Recent Activity",
-            });
-
             const activityList = activitySection.createEl("div", { cls: "chromadb-activity-list" });
 
             for (const entry of activityLog) {
@@ -712,7 +696,58 @@ export class ChromaDBView extends ItemView {
                 entryEl.createEl("span", { cls: "chromadb-activity-time", text: timeStr });
                 entryEl.createEl("span", { cls: "chromadb-activity-msg", text: entry.message });
             }
+        } else {
+            activitySection.createEl("div", {
+                cls:  "chromadb-activity-empty",
+                text: "No recent activity",
+            });
         }
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Database stats section
+        // ─────────────────────────────────────────────────────────────────────
+        const dbSection = scrollArea.createEl("div", { cls: "chromadb-db-section" });
+        dbSection.createEl("div", {
+            cls:  "chromadb-section-header",
+            text: "Database",
+        });
+
+        const dbStats = dbSection.createEl("div", { cls: "chromadb-db-stats" });
+
+        // Collection name
+        this.createStatRow(dbStats, "Collection", this.plugin.getCollectionName());
+
+        // Backend URL
+        const backendUrl = this.plugin.settings.chromaDbUrl;
+        const urlDisplay = backendUrl.replace(/^https?:\/\//, "");
+        this.createStatRow(dbStats, "Backend", urlDisplay);
+
+        // Files to sync count
+        const filesToSync = this.plugin.syncManager.getFilesToSync().length;
+        this.createStatRow(dbStats, "Tracked files", String(filesToSync));
+
+        // Fetch async stats (only when not syncing)
+        if (!isSyncing) {
+            // Chunk count
+            this.plugin.chromaClient.getCollectionCount().then((count) => {
+                if (dbStats.isConnected) {
+                    this.createStatRow(dbStats, "Indexed chunks", String(count));
+                }
+            }).catch(() => {});
+
+            // Folder tags count
+            this.plugin.chromaClient.getFolderTags().then((tags) => {
+                if (dbStats.isConnected) {
+                    this.createStatRow(dbStats, "Folder tags", String(tags.length));
+                }
+            }).catch(() => {});
+        }
+    }
+
+    private createStatRow(container: HTMLElement, label: string, value: string): void {
+        const row = container.createEl("div", { cls: "chromadb-stat-row" });
+        row.createEl("span", { cls: "chromadb-stat-label", text: label });
+        row.createEl("span", { cls: "chromadb-stat-value", text: value });
     }
 
     private formatTime(timestamp: number): string {
@@ -1212,29 +1247,24 @@ export class ChromaDBView extends ItemView {
             }
 
             /* ───────────────────────────────────────────────────────────────────────
-               Sync Info Section
+               Scrollable Content Area
                ─────────────────────────────────────────────────────────────────────── */
 
-            .chromadb-sync-info {
+            .chromadb-sync-scroll {
                 flex: 1;
-                padding: 12px;
                 overflow-y: auto;
+                padding: 12px;
             }
 
-            .chromadb-info-label {
-                display: flex;
-                align-items: center;
-                gap: 8px;
-                padding: 8px 10px;
-                margin-bottom: 4px;
-                background: var(--background-secondary);
-                border-radius: var(--radius-s);
-                font-size: 0.85em;
+            .chromadb-section-header {
+                font-size: 0.75em;
+                font-weight: 600;
                 color: var(--text-muted);
-            }
-
-            .chromadb-info-label:last-child {
-                margin-bottom: 0;
+                text-transform: uppercase;
+                letter-spacing: 0.05em;
+                padding-bottom: 8px;
+                margin-bottom: 8px;
+                border-bottom: 1px solid var(--background-modifier-border);
             }
 
             /* ───────────────────────────────────────────────────────────────────────
@@ -1242,34 +1272,19 @@ export class ChromaDBView extends ItemView {
                ─────────────────────────────────────────────────────────────────────── */
 
             .chromadb-activity-section {
-                flex: 1;
-                display: flex;
-                flex-direction: column;
-                min-height: 0;
-                padding: 0 12px 12px 12px;
-            }
-
-            .chromadb-activity-header {
-                font-size: 0.8em;
-                font-weight: 600;
-                color: var(--text-muted);
-                text-transform: uppercase;
-                letter-spacing: 0.05em;
-                padding: 8px 0;
-                border-bottom: 1px solid var(--background-modifier-border);
-                margin-bottom: 8px;
+                margin-bottom: 16px;
             }
 
             .chromadb-activity-list {
-                flex: 1;
-                overflow-y: auto;
+                display: flex;
+                flex-direction: column;
+                gap: 2px;
             }
 
             .chromadb-activity-entry {
                 display: flex;
                 gap: 8px;
-                padding: 6px 8px;
-                margin-bottom: 2px;
+                padding: 5px 8px;
                 border-radius: var(--radius-s);
                 background: var(--background-secondary);
                 font-size: 0.8em;
@@ -1290,6 +1305,13 @@ export class ChromaDBView extends ItemView {
                 white-space: nowrap;
             }
 
+            .chromadb-activity-empty {
+                font-size: 0.8em;
+                color: var(--text-faint);
+                font-style: italic;
+                padding: 8px 0;
+            }
+
             .chromadb-activity-sync .chromadb-activity-msg {
                 color: var(--text-success);
             }
@@ -1300,6 +1322,41 @@ export class ChromaDBView extends ItemView {
 
             .chromadb-activity-error .chromadb-activity-msg {
                 color: var(--text-error);
+            }
+
+            /* ───────────────────────────────────────────────────────────────────────
+               Database Stats
+               ─────────────────────────────────────────────────────────────────────── */
+
+            .chromadb-db-section {
+                margin-bottom: 16px;
+            }
+
+            .chromadb-db-stats {
+                display: flex;
+                flex-direction: column;
+                gap: 4px;
+            }
+
+            .chromadb-stat-row {
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+                padding: 6px 10px;
+                background: var(--background-secondary);
+                border-radius: var(--radius-s);
+                font-size: 0.8em;
+            }
+
+            .chromadb-stat-label {
+                color: var(--text-muted);
+            }
+
+            .chromadb-stat-value {
+                color: var(--text-normal);
+                font-weight: 500;
+                font-family: var(--font-monospace);
+                font-size: 0.95em;
             }
 
             .chromadb-activity-query .chromadb-activity-msg {
