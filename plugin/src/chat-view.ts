@@ -683,32 +683,6 @@ export class ChromaDBView extends ItemView {
         const scrollArea = wrapper.createEl("div", { cls: "chromadb-sync-scroll" });
 
         // ─────────────────────────────────────────────────────────────────────
-        // Activity log section
-        // ─────────────────────────────────────────────────────────────────────
-        const activitySection = scrollArea.createEl("div", { cls: "chromadb-activity-section" });
-        activitySection.createEl("div", {
-            cls:  "chromadb-section-header",
-            text: "Recent Activity",
-        });
-
-        if (activityLog.length > 0) {
-            const activityList = activitySection.createEl("div", { cls: "chromadb-activity-list" });
-
-            for (const entry of activityLog) {
-                const entryEl = activityList.createEl("div", { cls: `chromadb-activity-entry chromadb-activity-${entry.type}` });
-
-                const timeStr = this.formatTime(entry.timestamp);
-                entryEl.createEl("span", { cls: "chromadb-activity-time", text: timeStr });
-                entryEl.createEl("span", { cls: "chromadb-activity-msg", text: entry.message });
-            }
-        } else {
-            activitySection.createEl("div", {
-                cls:  "chromadb-activity-empty",
-                text: "No recent activity",
-            });
-        }
-
-        // ─────────────────────────────────────────────────────────────────────
         // Database stats section
         // ─────────────────────────────────────────────────────────────────────
         const dbSection = scrollArea.createEl("div", { cls: "chromadb-db-section" });
@@ -743,6 +717,32 @@ export class ChromaDBView extends ItemView {
 
         if (!isSyncing && cacheExpired) {
             this.fetchStats(dbStats);
+        }
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Activity log section
+        // ─────────────────────────────────────────────────────────────────────
+        const activitySection = scrollArea.createEl("div", { cls: "chromadb-activity-section" });
+        activitySection.createEl("div", {
+            cls:  "chromadb-section-header",
+            text: "Recent Activity",
+        });
+
+        if (activityLog.length > 0) {
+            const activityList = activitySection.createEl("div", { cls: "chromadb-activity-list" });
+
+            for (const entry of activityLog) {
+                const entryEl = activityList.createEl("div", { cls: `chromadb-activity-entry chromadb-activity-${entry.type}` });
+
+                const timeStr = this.formatTime(entry.timestamp);
+                entryEl.createEl("span", { cls: "chromadb-activity-time", text: timeStr });
+                entryEl.createEl("span", { cls: "chromadb-activity-msg", text: entry.message });
+            }
+        } else {
+            activitySection.createEl("div", {
+                cls:  "chromadb-activity-empty",
+                text: "No recent activity",
+            });
         }
     }
 
