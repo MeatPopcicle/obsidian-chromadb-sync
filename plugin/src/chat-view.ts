@@ -602,6 +602,19 @@ export class ChromaDBView extends ItemView {
         }).catch(() => {
             // Ignore errors
         });
+
+        // Settings link
+        const settingsLink = wrapper.createEl("div", { cls: "chromadb-settings-link" });
+        const link = settingsLink.createEl("a", {
+            text: "Open Settings",
+            href: "#",
+        });
+        link.addEventListener("click", (e) => {
+            e.preventDefault();
+            // Open settings tab and scroll to ChromaDB Sync
+            (this.app as any).setting.open();
+            (this.app as any).setting.openTabById("chromadb-sync");
+        });
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -932,6 +945,22 @@ export class ChromaDBView extends ItemView {
 
             .chromadb-info-label {
                 margin-bottom: 4px;
+            }
+
+            .chromadb-settings-link {
+                margin-top: 16px;
+                padding-top: 12px;
+                border-top: 1px solid var(--background-modifier-border);
+            }
+
+            .chromadb-settings-link a {
+                color: var(--text-accent);
+                text-decoration: none;
+                font-size: 13px;
+            }
+
+            .chromadb-settings-link a:hover {
+                text-decoration: underline;
             }
         `;
         container.appendChild(style);
