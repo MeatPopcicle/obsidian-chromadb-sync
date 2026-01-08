@@ -201,12 +201,20 @@ export default class ChromaDBSyncPlugin extends Plugin {
         this.registerEvent(
             this.app.workspace.on("file-menu", (menu: Menu, file) => {
                 if (file instanceof TFolder) {
-                    const folderPath   = file.path;
-                    const isIncluded   = this.settings.includeFolders.includes(folderPath);
-                    const isExcluded   = this.settings.excludeFolders.includes(folderPath);
+                    const folderPath = file.path;
+                    const isExplicitlyIncluded = this.settings.includeFolders.includes(folderPath);
+                    const isExplicitlyExcluded = this.settings.excludeFolders.includes(folderPath);
+                    const whitelistMode        = this.settings.includeFolders.length > 0;
 
-                    if (isIncluded) {
-                        // Option to remove from included folders
+                    // Check if folder is within sync scope (would be synced if not excluded)
+                    const isInSyncScope = whitelistMode
+                        ? this.settings.includeFolders.some((f) => folderPath.startsWith(f + "/") || folderPath === f)
+                        : true;
+
+                    // ─────────────────────────────────────────────────────────
+                    // "Remove from sync" - only if explicitly in includeFolders
+                    // ─────────────────────────────────────────────────────────
+                    if (isExplicitlyIncluded) {
                         menu.addItem((item) => {
                             item.setTitle("Remove from ChromaDB sync")
                                 .setIcon("folder-minus")
@@ -228,27 +236,27 @@ export default class ChromaDBSyncPlugin extends Plugin {
                                     }
                                 });
                         });
-                    } else {
-                        // Option to add to included folders
+                    }
+
+                    // ─────────────────────────────────────────────────────────
+                    // "Add to sync" - only in whitelist mode, not already included, not excluded
+                    // ─────────────────────────────────────────────────────────
+                    if (whitelistMode && !isExplicitlyIncluded && !isExplicitlyExcluded) {
                         menu.addItem((item) => {
                             item.setTitle("Add to ChromaDB sync")
                                 .setIcon("folder-plus")
                                 .onClick(async () => {
-                                    if (!this.settings.includeFolders.includes(folderPath)) {
-                                        this.settings.includeFolders.push(folderPath);
-                                        // Also remove from excludes if present
-                                        this.settings.excludeFolders = this.settings.excludeFolders.filter(
-                                            (f) => f !== folderPath
-                                        );
-                                        await this.saveSettings();
-                                        new Notice(`Added to sync: ${folderPath}`);
-                                    }
+                                    this.settings.includeFolders.push(folderPath);
+                                    await this.saveSettings();
+                                    new Notice(`Added to sync: ${folderPath}`);
                                 });
                         });
                     }
 
-                    // Exclude/unexclude option
-                    if (isExcluded) {
+                    // ─────────────────────────────────────────────────────────
+                    // "Remove from exclusions" - only if explicitly excluded
+                    // ─────────────────────────────────────────────────────────
+                    if (isExplicitlyExcluded) {
                         menu.addItem((item) => {
                             item.setTitle("Remove from ChromaDB exclusions")
                                 .setIcon("folder-check")
@@ -260,34 +268,45 @@ export default class ChromaDBSyncPlugin extends Plugin {
                                     new Notice(`Removed from exclusions: ${folderPath}`);
                                 });
                         });
-                    } else if (!isIncluded) {
-                        // Only show exclude option if not already in include list
+                    }
+
+                    // ─────────────────────────────────────────────────────────
+                    // "Exclude from sync" - only if in sync scope and not already excluded
+                    // ─────────────────────────────────────────────────────────
+                    if (isInSyncScope && !isExplicitlyExcluded && !isExplicitlyIncluded) {
                         menu.addItem((item) => {
                             item.setTitle("Exclude from ChromaDB sync")
                                 .setIcon("folder-x")
                                 .onClick(async () => {
-                                    if (!this.settings.excludeFolders.includes(folderPath)) {
-                                        this.settings.excludeFolders.push(folderPath);
-                                        await this.saveSettings();
-                                        new Notice(`Excluded from sync: ${folderPath}`);
-                                    }
+                                    this.settings.excludeFolders.push(folderPath);
+                                    await this.saveSettings();
+                                    new Notice(`Excluded from sync: ${folderPath}`);
                                 });
                         });
                     }
                 } else if (file instanceof TFile) {
-                    // File context menu
-                    const filePath   = file.path;
-                    const fileName   = file.name;
-                    const isExcluded = this.settings.excludePatterns.some((p) =>
+                    // Only show options for supported file types
+                    if (!this.isSupportedFile(file)) return;
+
+                    const filePath = file.path;
+                    const fileName = file.name;
+
+                    // Check if file is in sync scope
+                    const fileInSyncScope = this.syncManager.isFileIncluded(filePath);
+
+                    // Check if file is explicitly excluded by pattern
+                    const isExcludedByPattern = this.settings.excludePatterns.some((p) =>
                         filePath.includes(p) || fileName === p
                     );
 
-                    if (isExcluded) {
+                    // ─────────────────────────────────────────────────────────
+                    // "Remove from exclusions" - only if excluded by pattern
+                    // ─────────────────────────────────────────────────────────
+                    if (isExcludedByPattern) {
                         menu.addItem((item) => {
                             item.setTitle("Remove from ChromaDB exclusions")
                                 .setIcon("file-check")
                                 .onClick(async () => {
-                                    // Remove patterns that match this file
                                     this.settings.excludePatterns = this.settings.excludePatterns.filter(
                                         (p) => !filePath.includes(p) && fileName !== p
                                     );
@@ -295,16 +314,19 @@ export default class ChromaDBSyncPlugin extends Plugin {
                                     new Notice(`Removed from exclusions: ${fileName}`);
                                 });
                         });
-                    } else {
+                    }
+
+                    // ─────────────────────────────────────────────────────────
+                    // "Exclude from sync" - only if file would be synced and not already excluded
+                    // ─────────────────────────────────────────────────────────
+                    if (fileInSyncScope && !isExcludedByPattern) {
                         menu.addItem((item) => {
                             item.setTitle("Exclude from ChromaDB sync")
                                 .setIcon("file-x")
                                 .onClick(async () => {
-                                    if (!this.settings.excludePatterns.includes(fileName)) {
-                                        this.settings.excludePatterns.push(fileName);
-                                        await this.saveSettings();
-                                        new Notice(`Excluded from sync: ${fileName}`);
-                                    }
+                                    this.settings.excludePatterns.push(fileName);
+                                    await this.saveSettings();
+                                    new Notice(`Excluded from sync: ${fileName}`);
                                 });
                         });
                     }
