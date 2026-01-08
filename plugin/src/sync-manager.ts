@@ -325,18 +325,19 @@ export class SyncManager {
         let syncedCount    = 0;
         let skippedCount   = 0;
         let chunksTotal    = 0;
-        const BATCH_SIZE   = 10;
+        const batchSize    = this.settings.batchSyncSize || 20;
+        const batchDelay   = this.settings.batchSyncDelayMs || 2000;
 
         try {
-            for (let i = 0; i < filesToSync.length; i += BATCH_SIZE) {
+            for (let i = 0; i < filesToSync.length; i += batchSize) {
                 // Check for cancellation
                 if (this.cancelRequested) {
                     this.log("Sync cancelled by user", { syncedCount, skippedCount, totalFiles });
                     break;
                 }
 
-                const batch = filesToSync.slice(i, i + BATCH_SIZE);
-                this.log("Processing batch", { batchStart: i, batchSize: batch.length });
+                const batch = filesToSync.slice(i, i + batchSize);
+                this.log("Processing batch", { batchStart: i, batchSize: batch.length, delay: batchDelay });
 
                 for (const file of batch) {
                     if (this.cancelRequested) break;
@@ -358,9 +359,9 @@ export class SyncManager {
                     }
                 }
 
-                // Small delay between batches
-                if (i + BATCH_SIZE < filesToSync.length && !this.cancelRequested) {
-                    await this.delay(100);
+                // Throttle delay between batches
+                if (i + batchSize < filesToSync.length && !this.cancelRequested) {
+                    await this.delay(batchDelay);
                 }
             }
         } finally {

@@ -26,6 +26,8 @@ export interface ChromaDBSyncSettings {
     includeFrontmatter:    boolean;
     includeWikilinks:      boolean;
     includeTags:           boolean;
+    batchSyncSize:         number;
+    batchSyncDelayMs:      number;
 }
 
 export const DEFAULT_SETTINGS: ChromaDBSyncSettings = {
@@ -44,6 +46,8 @@ export const DEFAULT_SETTINGS: ChromaDBSyncSettings = {
     includeFrontmatter:    true,
     includeWikilinks:      true,
     includeTags:           true,
+    batchSyncSize:         20,
+    batchSyncDelayMs:      2000,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -240,6 +244,34 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                     .setDynamicTooltip()
                     .onChange(async (value) => {
                         this.plugin.settings.syncIntervalMinutes = value;
+                        await this.plugin.saveSettings();
+                    })
+            );
+
+        new Setting(containerEl)
+            .setName("Batch size")
+            .setDesc("Number of files to sync per batch (lower = gentler on system)")
+            .addSlider((slider) =>
+                slider
+                    .setLimits(5, 50, 5)
+                    .setValue(this.plugin.settings.batchSyncSize)
+                    .setDynamicTooltip()
+                    .onChange(async (value) => {
+                        this.plugin.settings.batchSyncSize = value;
+                        await this.plugin.saveSettings();
+                    })
+            );
+
+        new Setting(containerEl)
+            .setName("Batch delay (seconds)")
+            .setDesc("Pause between batches during full sync (higher = more throttled)")
+            .addSlider((slider) =>
+                slider
+                    .setLimits(0, 10, 1)
+                    .setValue(Math.round(this.plugin.settings.batchSyncDelayMs / 1000))
+                    .setDynamicTooltip()
+                    .onChange(async (value) => {
+                        this.plugin.settings.batchSyncDelayMs = value * 1000;
                         await this.plugin.saveSettings();
                     })
             );

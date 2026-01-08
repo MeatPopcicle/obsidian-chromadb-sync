@@ -167,7 +167,7 @@ export default class ChromaDBSyncPlugin extends Plugin {
         this.registerEvent(
             this.app.vault.on("modify", (file) => {
                 if (!this.settings.syncEnabled) return;
-                if (file instanceof TFile && file.extension === "md") {
+                if (file instanceof TFile && this.isSupportedFile(file)) {
                     this.syncManager.markDirty(file);
                 }
             })
@@ -176,7 +176,7 @@ export default class ChromaDBSyncPlugin extends Plugin {
         this.registerEvent(
             this.app.vault.on("delete", (file) => {
                 if (!this.settings.syncEnabled) return;
-                if (file instanceof TFile && file.extension === "md") {
+                if (file instanceof TFile && this.isSupportedFile(file)) {
                     this.syncManager.markDeleted(file.path);
                 }
             })
@@ -185,7 +185,7 @@ export default class ChromaDBSyncPlugin extends Plugin {
         this.registerEvent(
             this.app.vault.on("rename", (file, oldPath) => {
                 if (!this.settings.syncEnabled) return;
-                if (file instanceof TFile && file.extension === "md") {
+                if (file instanceof TFile && this.isSupportedFile(file)) {
                     this.syncManager.markDeleted(oldPath);
                     this.syncManager.markDirty(file);
                 }
@@ -541,6 +541,15 @@ export default class ChromaDBSyncPlugin extends Plugin {
             const modal = new FolderPurgeModal(this.app, folderPath, resolve);
             modal.open();
         });
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // File Type Helpers
+    // ─────────────────────────────────────────────────────────────────────────
+
+    private isSupportedFile(file: TFile): boolean {
+        const ext = file.extension.toLowerCase();
+        return ext === "md" || ext === "pdf";
     }
 }
 
