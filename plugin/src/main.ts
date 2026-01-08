@@ -198,10 +198,12 @@ export default class ChromaDBSyncPlugin extends Plugin {
         this.registerEvent(
             this.app.workspace.on("file-menu", (menu: Menu, file) => {
                 if (file instanceof TFolder) {
-                    const folderPath = file.path;
-                    const isIncluded = this.settings.includeFolders.includes(folderPath);
+                    const folderPath   = file.path;
+                    const isIncluded   = this.settings.includeFolders.includes(folderPath);
+                    const isExcluded   = this.settings.excludeFolders.includes(folderPath);
 
                     if (isIncluded) {
+                        // Option to remove from included folders
                         menu.addItem((item) => {
                             item.setTitle("Remove from ChromaDB sync")
                                 .setIcon("folder-minus")
@@ -211,17 +213,94 @@ export default class ChromaDBSyncPlugin extends Plugin {
                                     );
                                     await this.saveSettings();
                                     new Notice(`Removed from sync: ${folderPath}`);
+
+                                    const shouldPurge = await this.confirmFolderPurge(folderPath);
+                                    if (shouldPurge) {
+                                        try {
+                                            const deleted = await this.chromaClient.deleteByFolder(folderPath);
+                                            new Notice(`Purged ${deleted} file(s) from database`);
+                                        } catch (e) {
+                                            new Notice(`Failed to purge: ${e.message}`);
+                                        }
+                                    }
                                 });
                         });
                     } else {
+                        // Option to add to included folders
                         menu.addItem((item) => {
                             item.setTitle("Add to ChromaDB sync")
                                 .setIcon("folder-plus")
                                 .onClick(async () => {
                                     if (!this.settings.includeFolders.includes(folderPath)) {
                                         this.settings.includeFolders.push(folderPath);
+                                        // Also remove from excludes if present
+                                        this.settings.excludeFolders = this.settings.excludeFolders.filter(
+                                            (f) => f !== folderPath
+                                        );
                                         await this.saveSettings();
                                         new Notice(`Added to sync: ${folderPath}`);
+                                    }
+                                });
+                        });
+                    }
+
+                    // Exclude/unexclude option
+                    if (isExcluded) {
+                        menu.addItem((item) => {
+                            item.setTitle("Remove from ChromaDB exclusions")
+                                .setIcon("folder-check")
+                                .onClick(async () => {
+                                    this.settings.excludeFolders = this.settings.excludeFolders.filter(
+                                        (f) => f !== folderPath
+                                    );
+                                    await this.saveSettings();
+                                    new Notice(`Removed from exclusions: ${folderPath}`);
+                                });
+                        });
+                    } else if (!isIncluded) {
+                        // Only show exclude option if not already in include list
+                        menu.addItem((item) => {
+                            item.setTitle("Exclude from ChromaDB sync")
+                                .setIcon("folder-x")
+                                .onClick(async () => {
+                                    if (!this.settings.excludeFolders.includes(folderPath)) {
+                                        this.settings.excludeFolders.push(folderPath);
+                                        await this.saveSettings();
+                                        new Notice(`Excluded from sync: ${folderPath}`);
+                                    }
+                                });
+                        });
+                    }
+                } else if (file instanceof TFile) {
+                    // File context menu
+                    const filePath   = file.path;
+                    const fileName   = file.name;
+                    const isExcluded = this.settings.excludePatterns.some((p) =>
+                        filePath.includes(p) || fileName === p
+                    );
+
+                    if (isExcluded) {
+                        menu.addItem((item) => {
+                            item.setTitle("Remove from ChromaDB exclusions")
+                                .setIcon("file-check")
+                                .onClick(async () => {
+                                    // Remove patterns that match this file
+                                    this.settings.excludePatterns = this.settings.excludePatterns.filter(
+                                        (p) => !filePath.includes(p) && fileName !== p
+                                    );
+                                    await this.saveSettings();
+                                    new Notice(`Removed from exclusions: ${fileName}`);
+                                });
+                        });
+                    } else {
+                        menu.addItem((item) => {
+                            item.setTitle("Exclude from ChromaDB sync")
+                                .setIcon("file-x")
+                                .onClick(async () => {
+                                    if (!this.settings.excludePatterns.includes(fileName)) {
+                                        this.settings.excludePatterns.push(fileName);
+                                        await this.saveSettings();
+                                        new Notice(`Excluded from sync: ${fileName}`);
                                     }
                                 });
                         });
@@ -370,14 +449,26 @@ export default class ChromaDBSyncPlugin extends Plugin {
             return;
         }
 
-        new Notice(`Syncing ${preview.length} files...`);
+        new Notice(`Checking ${preview.length} files...`);
         try {
-            const count = await this.syncManager.syncAllFiles((current, total, fileName) => {
+            const result = await this.syncManager.syncAllFiles((current, total, fileName, synced, skipped) => {
                 if (this.statusBarItem) {
-                    this.statusBarItem.setText(`Syncing ${current}/${total}: ${fileName}`);
+                    this.statusBarItem.setText(`Syncing ${current}/${total}: ${fileName} (${synced} new)`);
                 }
             });
-            new Notice(`Sync complete: ${count} files`);
+
+            // Build result message
+            const parts: string[] = [];
+            if (result.synced > 0) {
+                parts.push(`${result.synced} synced`);
+            }
+            if (result.skipped > 0) {
+                parts.push(`${result.skipped} unchanged`);
+            }
+            const message = parts.length > 0
+                ? `Sync complete: ${parts.join(", ")}`
+                : "Sync complete: no changes";
+            new Notice(message);
             this.updateStatusBar();
         } catch (error) {
             new Notice(`Sync failed: ${error.message}`);
@@ -444,6 +535,13 @@ export default class ChromaDBSyncPlugin extends Plugin {
             modal.open();
         });
     }
+
+    async confirmFolderPurge(folderPath: string): Promise<boolean> {
+        return new Promise((resolve) => {
+            const modal = new FolderPurgeModal(this.app, folderPath, resolve);
+            modal.open();
+        });
+    }
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -475,6 +573,55 @@ class ConfirmModal extends Modal {
             .addButton((btn) =>
                 btn
                     .setButtonText("Delete")
+                    .setWarning()
+                    .onClick(() => {
+                        this.result(true);
+                        this.close();
+                    })
+            );
+    }
+
+    onClose() {
+        const { contentEl } = this;
+        contentEl.empty();
+    }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// Folder Purge Modal
+// ════════════════════════════════════════════════════════════════════════════
+
+class FolderPurgeModal extends Modal {
+    folderPath: string;
+    result:     (value: boolean) => void;
+
+    constructor(app: App, folderPath: string, onResult: (value: boolean) => void) {
+        super(app);
+        this.folderPath = folderPath;
+        this.result     = onResult;
+    }
+
+    onOpen() {
+        const { contentEl } = this;
+        contentEl.createEl("h2", { text: "Purge folder from database?" });
+        contentEl.createEl("p", {
+            text: `The folder "${this.folderPath}" was removed from sync. Would you like to also delete its data from the ChromaDB database?`,
+        });
+        contentEl.createEl("p", {
+            text: "If you don't purge now, the data will remain searchable until you sync a different folder or purge the entire collection.",
+            cls:  "mod-muted",
+        });
+
+        new Setting(contentEl)
+            .addButton((btn) =>
+                btn.setButtonText("Keep Data").onClick(() => {
+                    this.result(false);
+                    this.close();
+                })
+            )
+            .addButton((btn) =>
+                btn
+                    .setButtonText("Purge Data")
                     .setWarning()
                     .onClick(() => {
                         this.result(true);

@@ -94,6 +94,7 @@ class SyncFileResponse(BaseModel):
     chunks:      int
     collection:  str
     file_path:   str
+    skipped:     bool = False  # True if content unchanged, no sync needed
 
 
 class QueryRequest(BaseModel):
@@ -119,9 +120,18 @@ class DeleteRequest(BaseModel):
     file_path:  str
 
 
+class DeleteFolderRequest(BaseModel):
+    collection:  str
+    folder_path: str
+
+
 class CollectionInfo(BaseModel):
     name:  str
     count: int
+
+
+class FolderTagsRequest(BaseModel):
+    collection: str
 
 
 # ───────────────────────────────────────────────────────────────────────────────
@@ -200,6 +210,36 @@ async def list_collections():
             count=col.count()
         ))
     return result
+
+
+@app.post("/collections/folder-tags")
+async def get_folder_tags(request: FolderTagsRequest):
+    """Get unique folder tags from a collection."""
+    try:
+        try:
+            collection = chroma_client.get_collection(request.collection)
+        except Exception as e:
+            if "does not exist" in str(e):
+                return {"tags": []}
+            raise
+
+        # Get all documents with their metadata
+        all_docs = collection.get(include=["metadatas"], limit=100000)
+
+        if not all_docs["metadatas"]:
+            return {"tags": []}
+
+        # Extract unique folder tags
+        tags = set()
+        for meta in all_docs["metadatas"]:
+            tag = meta.get("folder_tag", "")
+            if tag:
+                tags.add(tag)
+
+        return {"tags": sorted(list(tags))}
+    except Exception as e:
+        logger.error(f"Get folder tags failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/collections/{name}")
@@ -286,7 +326,8 @@ async def sync_markdown(request: SyncMarkdownRequest):
                 success=True,
                 chunks=len(existing["ids"]) if existing["ids"] else 0,
                 collection=request.collection,
-                file_path=request.file_path
+                file_path=request.file_path,
+                skipped=True
             )
 
         # ─────────────────────────────────────────────────────────────────
@@ -413,7 +454,8 @@ async def sync_pdf(
                 success=True,
                 chunks=len(existing["ids"]) if existing["ids"] else 0,
                 collection=collection,
-                file_path=file_path
+                file_path=file_path,
+                skipped=True
             )
 
         # ─────────────────────────────────────────────────────────────────
@@ -949,6 +991,56 @@ async def delete_file(request: DeleteRequest):
         return {"deleted": True, "file_path": request.file_path}
     except Exception as e:
         logger.error(f"Delete failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/delete/folder")
+async def delete_folder(request: DeleteFolderRequest):
+    """Delete all chunks for files in a folder from a collection."""
+    logger.info(f"Deleting folder {request.folder_path} from {request.collection}")
+
+    try:
+        # Try to get the collection - if it doesn't exist, nothing to delete
+        try:
+            collection = chroma_client.get_collection(request.collection)
+        except Exception as e:
+            if "does not exist" in str(e):
+                logger.info(f"Collection {request.collection} does not exist, nothing to delete")
+                return {"deleted": True, "folder_path": request.folder_path, "files_deleted": 0}
+            raise
+
+        # ChromaDB doesn't support prefix matching, so we need to get all and filter
+        # Get all unique sources in the collection
+        all_docs = collection.get(include=["metadatas"], limit=100000)
+
+        if not all_docs["metadatas"]:
+            return {"deleted": True, "folder_path": request.folder_path, "files_deleted": 0}
+
+        # Find all sources that start with this folder path
+        folder_prefix = request.folder_path if request.folder_path.endswith("/") else request.folder_path + "/"
+        sources_to_delete = set()
+
+        for meta in all_docs["metadatas"]:
+            source = meta.get("source", "")
+            if source.startswith(folder_prefix):
+                sources_to_delete.add(source)
+
+        # Delete each source's chunks
+        for source in sources_to_delete:
+            try:
+                collection.delete(where={"source": source})
+            except Exception:
+                pass  # Continue with other files
+
+        logger.info(f"Deleted {len(sources_to_delete)} files from folder {request.folder_path}")
+
+        return {
+            "deleted":       True,
+            "folder_path":   request.folder_path,
+            "files_deleted": len(sources_to_delete),
+        }
+    except Exception as e:
+        logger.error(f"Delete folder failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 

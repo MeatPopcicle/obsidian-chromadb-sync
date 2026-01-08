@@ -9,6 +9,16 @@ import { ChromaDBClient } from "./chromadb-client";
 import type { DebugLogger } from "./debug-logger";
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Types
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface SyncResult {
+    synced:  number;
+    skipped: number;
+    chunks:  number;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Supported file types
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -36,6 +46,7 @@ function stripFolderPrefix(folderName: string): string {
 /**
  * Extract folder tag from a file path.
  * Uses the immediate parent folder with prefix stripped.
+ * Normalized to lowercase for case-insensitive matching.
  */
 function getFolderTag(filePath: string): string {
     const parts = filePath.split("/");
@@ -45,9 +56,9 @@ function getFolderTag(filePath: string): string {
         return "";
     }
 
-    // Get immediate parent folder
+    // Get immediate parent folder, strip prefix, normalize to lowercase
     const parentFolder = parts[parts.length - 2];
-    return stripFolderPrefix(parentFolder);
+    return stripFolderPrefix(parentFolder).toLowerCase();
 }
 
 function isMarkdownFile(path: string): boolean {
@@ -215,7 +226,7 @@ export class SyncManager {
     // Sync Operations
     // ─────────────────────────────────────────────────────────────────────────
 
-    async syncFile(file: TFile): Promise<number> {
+    async syncFile(file: TFile): Promise<{ chunks: number; skipped: boolean }> {
         this.log("Syncing file", { path: file.path });
 
         if (isMarkdownFile(file.path)) {
@@ -225,10 +236,10 @@ export class SyncManager {
         }
 
         this.log("Unsupported file type", { path: file.path });
-        return 0;
+        return { chunks: 0, skipped: true };
     }
 
-    private async syncMarkdownFile(file: TFile): Promise<number> {
+    private async syncMarkdownFile(file: TFile): Promise<{ chunks: number; skipped: boolean }> {
         const content   = await this.app.vault.read(file);
         const folderTag = getFolderTag(file.path);
 
@@ -240,11 +251,11 @@ export class SyncManager {
             folderTag
         );
 
-        this.log("Markdown synced", { path: file.path, chunks: result.chunks, folderTag });
-        return result.chunks;
+        this.log("Markdown synced", { path: file.path, chunks: result.chunks, skipped: result.skipped, folderTag });
+        return { chunks: result.chunks, skipped: result.skipped };
     }
 
-    private async syncPdfFile(file: TFile): Promise<number> {
+    private async syncPdfFile(file: TFile): Promise<{ chunks: number; skipped: boolean }> {
         const data      = await this.app.vault.readBinary(file);
         const folderTag = getFolderTag(file.path);
 
@@ -256,8 +267,8 @@ export class SyncManager {
             folderTag
         );
 
-        this.log("PDF synced", { path: file.path, chunks: result.chunks, folderTag });
-        return result.chunks;
+        this.log("PDF synced", { path: file.path, chunks: result.chunks, skipped: result.skipped, folderTag });
+        return { chunks: result.chunks, skipped: result.skipped };
     }
 
     async syncDirtyFiles(): Promise<number> {
@@ -290,11 +301,11 @@ export class SyncManager {
     }
 
     async syncAllFiles(
-        onProgress?: (current: number, total: number, fileName: string) => void
-    ): Promise<number> {
+        onProgress?: (current: number, total: number, fileName: string, synced: number, skipped: number) => void
+    ): Promise<SyncResult> {
         if (this.isSyncing) {
             this.log("Sync already in progress");
-            return 0;
+            return { synced: 0, skipped: 0, chunks: 0 };
         }
 
         this.isSyncing = true;
@@ -310,15 +321,17 @@ export class SyncManager {
             excluded:    allFiles.length - totalFiles,
         });
 
-        let syncedCount  = 0;
-        let chunksTotal  = 0;
-        const BATCH_SIZE = 10;
+        let processedCount = 0;
+        let syncedCount    = 0;
+        let skippedCount   = 0;
+        let chunksTotal    = 0;
+        const BATCH_SIZE   = 10;
 
         try {
             for (let i = 0; i < filesToSync.length; i += BATCH_SIZE) {
                 // Check for cancellation
                 if (this.cancelRequested) {
-                    this.log("Sync cancelled by user", { syncedCount, totalFiles });
+                    this.log("Sync cancelled by user", { syncedCount, skippedCount, totalFiles });
                     break;
                 }
 
@@ -329,13 +342,19 @@ export class SyncManager {
                     if (this.cancelRequested) break;
 
                     try {
-                        onProgress?.(syncedCount + 1, totalFiles, file.name);
-                        const chunks = await this.syncFile(file);
-                        chunksTotal += chunks;
-                        syncedCount++;
+                        processedCount++;
+                        onProgress?.(processedCount, totalFiles, file.name, syncedCount, skippedCount);
+                        const result = await this.syncFile(file);
+                        chunksTotal += result.chunks;
+                        if (result.skipped) {
+                            skippedCount++;
+                        } else {
+                            syncedCount++;
+                        }
                     } catch (error) {
                         this.logger?.error(`Failed to sync ${file.path}`, error);
-                        syncedCount++;  // Still count it to keep progress moving
+                        // Count as skipped on error
+                        skippedCount++;
                     }
                 }
 
@@ -350,8 +369,8 @@ export class SyncManager {
         }
 
         this.clearDirty();
-        this.log("Full sync complete", { syncedCount, chunksTotal, cancelled: this.cancelRequested });
-        return syncedCount;
+        this.log("Full sync complete", { syncedCount, skippedCount, chunksTotal, cancelled: this.cancelRequested });
+        return { synced: syncedCount, skipped: skippedCount, chunks: chunksTotal };
     }
 
     // ─────────────────────────────────────────────────────────────────────────

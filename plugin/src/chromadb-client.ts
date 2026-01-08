@@ -16,6 +16,7 @@ export interface SyncResponse {
     chunks:     number;
     collection: string;
     file_path:  string;
+    skipped:    boolean;
 }
 
 export interface QueryResult {
@@ -184,6 +185,19 @@ export class ChromaDBClient {
         const collections = response.json as CollectionInfo[];
         const collection = collections.find(c => c.name === this.collectionName);
         return collection?.count || 0;
+    }
+
+    async getFolderTags(): Promise<string[]> {
+        const response = await this.request("/collections/folder-tags", "POST", {
+            collection: this.collectionName,
+        });
+
+        if (response.status !== 200) {
+            return [];
+        }
+
+        const result = response.json as { tags: string[] };
+        return result.tags || [];
     }
 
     async listCollections(): Promise<CollectionInfo[]> {
@@ -360,6 +374,25 @@ export class ChromaDBClient {
         this.log("Deleted by source", { sourcePath });
     }
 
+    async deleteByFolder(folderPath: string): Promise<number> {
+        this.log("Deleting by folder", { folderPath });
+
+        const response = await this.request("/delete/folder", "POST", {
+            collection:  this.collectionName,
+            folder_path: folderPath,
+        });
+
+        if (response.status !== 200) {
+            const err = response.text;
+            this.logger?.error("Failed to delete folder", { status: response.status, error: err });
+            throw new Error(`Failed to delete folder: ${err}`);
+        }
+
+        const result = response.json as { deleted: boolean; folder_path: string; files_deleted: number };
+        this.log("Deleted by folder", { folderPath, filesDeleted: result.files_deleted });
+        return result.files_deleted;
+    }
+
     // ─────────────────────────────────────────────────────────────────────────
     // Query
     // ─────────────────────────────────────────────────────────────────────────
@@ -375,8 +408,9 @@ export class ChromaDBClient {
             top_k:      nResults,
         };
 
+        // Normalize folder tag to lowercase for case-insensitive matching
         if (folderTag) {
-            body.folder_tag = folderTag;
+            body.folder_tag = folderTag.toLowerCase();
         }
 
         const response = await this.request("/query", "POST", body);
@@ -412,8 +446,9 @@ export class ChromaDBClient {
             body.model = model;
         }
 
+        // Normalize folder tag to lowercase for case-insensitive matching
         if (folderTag) {
-            body.folder_tag = folderTag;
+            body.folder_tag = folderTag.toLowerCase();
         }
 
         const response = await this.request("/query/synthesize", "POST", body);

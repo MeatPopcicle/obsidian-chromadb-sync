@@ -3,7 +3,7 @@
 // Right sidebar panel with Search, Chat, and Sync tabs
 // ════════════════════════════════════════════════════════════════════════════
 
-import { ItemView, WorkspaceLeaf, Setting, TFile, Notice } from "obsidian";
+import { ItemView, WorkspaceLeaf, Setting, TFile, Notice, setIcon } from "obsidian";
 import type ChromaDBSyncPlugin from "./main";
 
 export const VIEW_TYPE_CHROMADB = "chromadb-assistant-view";
@@ -27,15 +27,16 @@ interface ChatMessage {
 // ─────────────────────────────────────────────────────────────────────────────
 
 export class ChromaDBView extends ItemView {
-    plugin:         ChromaDBSyncPlugin;
-    activeTab:      TabType = "search";
-    contentEl:      HTMLElement;
-    inputEl:        HTMLInputElement | null = null;
-    filterInputEl:  HTMLInputElement | null = null;
-    resultsEl:      HTMLElement | null = null;
-    chatMessages:   ChatMessage[] = [];
-    synthesizeMode: boolean = false;
-    filterTag:      string = "";
+    plugin:           ChromaDBSyncPlugin;
+    activeTab:        TabType = "search";
+    contentEl:        HTMLElement;
+    inputEl:          HTMLInputElement | null = null;
+    filterInputEl:    HTMLInputElement | null = null;
+    resultsEl:        HTMLElement | null = null;
+    chatMessages:     ChatMessage[] = [];
+    synthesizeMode:   boolean = false;
+    filterTag:        string = "";
+    syncRefreshTimer: number | null = null;
 
     constructor(leaf: WorkspaceLeaf, plugin: ChromaDBSyncPlugin) {
         super(leaf);
@@ -101,7 +102,11 @@ export class ChromaDBView extends ItemView {
     }
 
     async onClose(): Promise<void> {
-        // Cleanup if needed
+        // Clear sync refresh timer
+        if (this.syncRefreshTimer !== null) {
+            window.clearInterval(this.syncRefreshTimer);
+            this.syncRefreshTimer = null;
+        }
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -138,6 +143,12 @@ export class ChromaDBView extends ItemView {
     private renderContent(): void {
         this.contentEl.empty();
 
+        // Clear sync refresh timer when switching away from sync tab
+        if (this.syncRefreshTimer !== null && this.activeTab !== "sync") {
+            window.clearInterval(this.syncRefreshTimer);
+            this.syncRefreshTimer = null;
+        }
+
         switch (this.activeTab) {
             case "search":
                 this.renderSearchTab();
@@ -147,6 +158,14 @@ export class ChromaDBView extends ItemView {
                 break;
             case "sync":
                 this.renderSyncTab();
+                // Start auto-refresh for sync tab to update status
+                if (this.syncRefreshTimer === null) {
+                    this.syncRefreshTimer = window.setInterval(() => {
+                        if (this.activeTab === "sync") {
+                            this.renderSyncTab();
+                        }
+                    }, 1000);
+                }
                 break;
         }
     }
@@ -168,17 +187,33 @@ export class ChromaDBView extends ItemView {
         // Input area
         const inputArea = wrapper.createEl("div", { cls: "chromadb-input-area" });
 
-        // Filter row
+        // Filter row with autocomplete
         const filterRow = inputArea.createEl("div", { cls: "chromadb-filter-row" });
         filterRow.createEl("span", { cls: "chromadb-filter-label", text: "Filter:" });
+
+        // Create datalist for autocomplete
+        const datalistId = "chromadb-folder-tags";
+        const datalist = filterRow.createEl("datalist", { attr: { id: datalistId } });
+
         this.filterInputEl = filterRow.createEl("input", {
             type:        "text",
-            placeholder: "Folder tag (e.g., BCM11)",
+            placeholder: "Folder tag...",
             cls:         "chromadb-filter-input",
             value:       this.filterTag,
+            attr:        { list: datalistId },
         });
         this.filterInputEl.addEventListener("input", () => {
             this.filterTag = this.filterInputEl?.value.trim() || "";
+        });
+
+        // Fetch folder tags for autocomplete
+        this.plugin.chromaClient.getFolderTags().then((tags) => {
+            datalist.empty();
+            for (const tag of tags) {
+                datalist.createEl("option", { value: tag });
+            }
+        }).catch(() => {
+            // Ignore errors
         });
 
         // Synthesis toggle
@@ -518,18 +553,21 @@ export class ChromaDBView extends ItemView {
     // ─────────────────────────────────────────────────────────────────────────
 
     private renderSyncTab(): void {
+        // Clear and re-render just the sync content
+        this.contentEl.empty();
+
         const wrapper = this.contentEl.createEl("div", { cls: "chromadb-sync-wrapper" });
 
         // Status section
         const statusSection = wrapper.createEl("div", { cls: "chromadb-sync-status" });
 
         const syncEnabled = this.plugin.settings.syncEnabled;
-        const isSyncing = this.plugin.syncManager.isCurrentlySyncing();
-        const dirtyCount = this.plugin.syncManager.getDirtyCount();
+        const isSyncing   = this.plugin.syncManager.isCurrentlySyncing();
+        const dirtyCount  = this.plugin.syncManager.getDirtyCount();
 
         // Status indicator
         const statusRow = statusSection.createEl("div", { cls: "chromadb-status-row" });
-        const statusDot = statusRow.createEl("span", {
+        statusRow.createEl("span", {
             cls: `chromadb-status-dot ${isSyncing ? "syncing" : syncEnabled ? "enabled" : "disabled"}`,
         });
         statusRow.createEl("span", {
@@ -556,10 +594,17 @@ export class ChromaDBView extends ItemView {
             cls:  "chromadb-action-btn",
             text: "Sync Modified",
         });
-        syncModifiedBtn.disabled = !syncEnabled || dirtyCount === 0;
-        syncModifiedBtn.addEventListener("click", async () => {
-            await this.plugin.runManualSync();
-            this.renderContent();
+        syncModifiedBtn.disabled = !syncEnabled || dirtyCount === 0 || isSyncing;
+        syncModifiedBtn.addEventListener("click", async (e) => {
+            e.preventDefault();
+            const btn = e.target as HTMLButtonElement;
+            btn.disabled = true;
+            try {
+                await this.plugin.runManualSync();
+            } catch (err) {
+                console.error("Sync modified failed:", err);
+                new Notice(`Sync failed: ${err.message}`);
+            }
         });
 
         // Sync All button
@@ -567,24 +612,30 @@ export class ChromaDBView extends ItemView {
             cls:  "chromadb-action-btn",
             text: "Sync All",
         });
-        syncAllBtn.disabled = !syncEnabled;
-        syncAllBtn.addEventListener("click", async () => {
-            await this.plugin.runFullSync();
-            this.renderContent();
+        syncAllBtn.disabled = !syncEnabled || isSyncing;
+        syncAllBtn.addEventListener("click", async (e) => {
+            e.preventDefault();
+            const btn = e.target as HTMLButtonElement;
+            btn.disabled = true;
+            try {
+                await this.plugin.runFullSync();
+            } catch (err) {
+                console.error("Sync all failed:", err);
+                new Notice(`Sync failed: ${err.message}`);
+            }
         });
 
-        // Stop button
-        if (isSyncing) {
-            const stopBtn = actionsSection.createEl("button", {
-                cls:  "chromadb-action-btn chromadb-action-btn-warning",
-                text: "Stop Sync",
-            });
-            stopBtn.addEventListener("click", () => {
-                this.plugin.syncManager.requestCancel();
-                new Notice("Stopping sync...");
-                setTimeout(() => this.renderContent(), 500);
-            });
-        }
+        // Stop button - always visible, disabled when not syncing
+        const stopBtn = actionsSection.createEl("button", {
+            cls:  "chromadb-action-btn chromadb-action-btn-warning",
+            text: "Stop Sync",
+        });
+        stopBtn.disabled = !isSyncing;
+        stopBtn.addEventListener("click", (e) => {
+            e.preventDefault();
+            this.plugin.syncManager.requestCancel();
+            new Notice("Stopping sync...");
+        });
 
         // Collection info
         const infoSection = wrapper.createEl("div", { cls: "chromadb-sync-info" });
@@ -593,25 +644,26 @@ export class ChromaDBView extends ItemView {
             text: `Collection: ${this.plugin.getCollectionName()}`,
         });
 
-        // Fetch and display chunk count
-        this.plugin.chromaClient.getCollectionCount().then((count) => {
-            infoSection.createEl("div", {
-                cls:  "chromadb-info-label",
-                text: `Indexed chunks: ${count}`,
+        // Fetch and display chunk count (only when not syncing to avoid spam)
+        if (!isSyncing) {
+            this.plugin.chromaClient.getCollectionCount().then((count) => {
+                // Check element still exists before updating
+                if (infoSection.isConnected) {
+                    infoSection.createEl("div", {
+                        cls:  "chromadb-info-label",
+                        text: `Indexed chunks: ${count}`,
+                    });
+                }
+            }).catch(() => {
+                // Ignore errors
             });
-        }).catch(() => {
-            // Ignore errors
-        });
+        }
 
-        // Settings link
-        const settingsLink = wrapper.createEl("div", { cls: "chromadb-settings-link" });
-        const link = settingsLink.createEl("a", {
-            text: "Open Settings",
-            href: "#",
-        });
-        link.addEventListener("click", (e) => {
-            e.preventDefault();
-            // Open settings tab and scroll to ChromaDB Sync
+        // Settings button
+        const settingsBtn = wrapper.createEl("div", { cls: "chromadb-settings-btn" });
+        setIcon(settingsBtn, "settings");
+        settingsBtn.setAttribute("aria-label", "Open settings");
+        settingsBtn.addEventListener("click", () => {
             (this.app as any).setting.open();
             (this.app as any).setting.openTabById("chromadb-sync");
         });
@@ -624,6 +676,14 @@ export class ChromaDBView extends ItemView {
     private addStyles(container: HTMLElement): void {
         const style = document.createElement("style");
         style.textContent = `
+            /* ═══════════════════════════════════════════════════════════════════════
+               ChromaDB Sync Plugin Styles
+               ═══════════════════════════════════════════════════════════════════════ */
+
+            /* ───────────────────────────────────────────────────────────────────────
+               Container & Layout
+               ─────────────────────────────────────────────────────────────────────── */
+
             .chromadb-view-container {
                 display: flex;
                 flex-direction: column;
@@ -634,26 +694,32 @@ export class ChromaDBView extends ItemView {
             .chromadb-tab-bar {
                 display: flex;
                 gap: 4px;
-                padding: 8px;
+                padding: 12px 12px 8px 12px;
                 border-bottom: 1px solid var(--background-modifier-border);
             }
 
             .chromadb-tab {
                 flex: 1;
                 padding: 6px 12px;
-                border: none;
-                border-radius: 4px;
+                border: 1px solid var(--background-modifier-border);
+                border-radius: var(--radius-s);
                 background: var(--background-secondary);
+                color: var(--text-muted);
                 cursor: pointer;
-                font-size: 13px;
+                font-size: 0.85em;
+                font-weight: 500;
+                transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
             }
 
             .chromadb-tab:hover {
                 background: var(--background-modifier-hover);
+                border-color: var(--background-modifier-border-hover);
+                color: var(--text-normal);
             }
 
             .chromadb-tab.active {
                 background: var(--interactive-accent);
+                border-color: var(--interactive-accent);
                 color: var(--text-on-accent);
             }
 
@@ -664,9 +730,12 @@ export class ChromaDBView extends ItemView {
                 flex-direction: column;
             }
 
+            /* ───────────────────────────────────────────────────────────────────────
+               Search & Chat Wrappers
+               ─────────────────────────────────────────────────────────────────────── */
+
             .chromadb-search-wrapper,
-            .chromadb-chat-wrapper,
-            .chromadb-sync-wrapper {
+            .chromadb-chat-wrapper {
                 display: flex;
                 flex-direction: column;
                 height: 100%;
@@ -676,12 +745,17 @@ export class ChromaDBView extends ItemView {
             .chromadb-messages {
                 flex: 1;
                 overflow-y: auto;
-                padding: 12px;
+                padding: 8px;
             }
 
+            /* ───────────────────────────────────────────────────────────────────────
+               Input Area
+               ─────────────────────────────────────────────────────────────────────── */
+
             .chromadb-input-area {
-                padding: 8px 12px;
+                padding: 12px;
                 border-top: 1px solid var(--background-modifier-border);
+                background: var(--background-primary);
             }
 
             .chromadb-filter-row {
@@ -692,28 +766,41 @@ export class ChromaDBView extends ItemView {
             }
 
             .chromadb-filter-label {
-                font-size: 12px;
+                font-size: 0.85em;
                 color: var(--text-muted);
                 white-space: nowrap;
             }
 
             .chromadb-filter-input {
                 flex: 1;
-                padding: 4px 8px;
+                padding: 6px 8px;
                 border: 1px solid var(--background-modifier-border);
-                border-radius: 4px;
+                border-radius: var(--radius-s);
                 background: var(--background-primary);
-                font-size: 12px;
+                font-size: 0.85em;
+                transition: border-color 0.15s ease;
+            }
+
+            .chromadb-filter-input:focus {
+                border-color: var(--interactive-accent);
+                outline: none;
             }
 
             .chromadb-toggle-row {
+                display: flex;
+                align-items: center;
+                gap: 6px;
                 margin-bottom: 8px;
-                font-size: 12px;
-                color: var(--text-muted);
+                padding: 4px 0;
             }
 
             .chromadb-toggle-label {
+                display: flex;
+                align-items: center;
+                gap: 6px;
                 cursor: pointer;
+                font-size: 0.85em;
+                color: var(--text-muted);
             }
 
             .chromadb-input-row {
@@ -723,93 +810,147 @@ export class ChromaDBView extends ItemView {
 
             .chromadb-input {
                 flex: 1;
-                padding: 8px;
+                padding: 8px 10px;
                 border: 1px solid var(--background-modifier-border);
-                border-radius: 4px;
+                border-radius: var(--radius-s);
                 background: var(--background-primary);
+                font-size: 0.9em;
+                transition: border-color 0.15s ease;
+            }
+
+            .chromadb-input:focus {
+                border-color: var(--interactive-accent);
+                outline: none;
             }
 
             .chromadb-send-btn {
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                gap: 6px;
                 padding: 8px 16px;
                 border: none;
-                border-radius: 4px;
+                border-radius: var(--radius-s);
                 background: var(--interactive-accent);
                 color: var(--text-on-accent);
+                font-size: 0.9em;
+                font-weight: 500;
                 cursor: pointer;
+                transition: background 0.15s ease;
             }
 
+            .chromadb-send-btn:hover {
+                background: var(--interactive-accent-hover);
+            }
+
+            /* ───────────────────────────────────────────────────────────────────────
+               Placeholder & States
+               ─────────────────────────────────────────────────────────────────────── */
+
             .chromadb-placeholder {
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                justify-content: center;
+                gap: 8px;
+                padding: 40px 20px;
                 color: var(--text-muted);
-                font-style: italic;
-                text-align: center;
-                padding: 24px;
+                font-size: 0.9em;
+                flex: 1;
             }
 
             .chromadb-loading {
                 color: var(--text-muted);
                 font-style: italic;
+                font-size: 0.85em;
             }
 
             .chromadb-error {
                 color: var(--text-error);
                 padding: 12px;
+                font-size: 0.85em;
             }
 
+            /* ───────────────────────────────────────────────────────────────────────
+               Search Results
+               ─────────────────────────────────────────────────────────────────────── */
+
             .chromadb-result-item {
-                padding: 10px;
-                margin-bottom: 8px;
+                padding: 10px 12px;
+                margin-bottom: 6px;
                 background: var(--background-secondary);
-                border-radius: 6px;
+                border-radius: var(--radius-m);
+                border: 1px solid var(--background-modifier-border);
                 cursor: pointer;
+                transition: border-color 0.15s ease, box-shadow 0.15s ease;
             }
 
             .chromadb-result-item:hover {
-                background: var(--background-modifier-hover);
+                border-color: var(--background-modifier-border-hover);
+                box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+            }
+
+            .chromadb-result-item:last-child {
+                margin-bottom: 0;
             }
 
             .chromadb-result-header {
                 display: flex;
                 justify-content: space-between;
+                align-items: flex-start;
                 margin-bottom: 4px;
             }
 
             .chromadb-result-source {
-                font-weight: bold;
+                font-weight: 600;
+                font-size: 0.9em;
+                color: var(--text-normal);
+                word-break: break-word;
             }
 
             .chromadb-result-score {
                 color: var(--text-muted);
-                font-size: 12px;
+                font-size: 0.8em;
+                font-weight: 500;
+                flex-shrink: 0;
+                margin-left: 8px;
             }
 
             .chromadb-result-section {
                 display: flex;
                 align-items: center;
                 gap: 4px;
-                font-size: 12px;
+                font-size: 0.8em;
                 color: var(--text-accent);
-                margin-bottom: 4px;
+                margin-bottom: 6px;
             }
 
             .chromadb-section-icon {
+                display: flex;
                 opacity: 0.7;
             }
 
             .chromadb-result-preview {
-                font-size: 13px;
+                font-size: 0.85em;
                 color: var(--text-muted);
+                line-height: 1.4;
             }
+
+            /* ───────────────────────────────────────────────────────────────────────
+               Answer Box (AI Synthesis)
+               ─────────────────────────────────────────────────────────────────────── */
 
             .chromadb-answer-box {
                 background: var(--background-secondary);
                 border: 1px solid var(--background-modifier-border);
-                border-radius: 6px;
+                border-radius: var(--radius-m);
                 padding: 12px;
                 margin-bottom: 12px;
             }
 
             .chromadb-answer-header {
-                font-weight: bold;
+                font-weight: 600;
+                font-size: 0.9em;
                 color: var(--text-accent);
                 margin-bottom: 8px;
             }
@@ -817,36 +958,50 @@ export class ChromaDBView extends ItemView {
             .chromadb-answer-text {
                 white-space: pre-wrap;
                 line-height: 1.5;
+                font-size: 0.9em;
             }
 
             .chromadb-sources {
                 margin-top: 12px;
+                padding-top: 12px;
+                border-top: 1px solid var(--background-modifier-border);
             }
 
             .chromadb-sources-header {
-                font-weight: bold;
-                margin-bottom: 6px;
+                font-weight: 600;
+                font-size: 0.85em;
+                margin-bottom: 8px;
+                color: var(--text-muted);
             }
 
             .chromadb-source-item {
                 display: flex;
                 justify-content: space-between;
-                padding: 6px 8px;
-                background: var(--background-secondary);
-                border-radius: 4px;
+                align-items: center;
+                padding: 6px 10px;
+                background: var(--background-primary);
+                border-radius: var(--radius-s);
                 margin-bottom: 4px;
                 cursor: pointer;
+                font-size: 0.85em;
+                transition: background 0.15s ease;
             }
 
             .chromadb-source-item:hover {
                 background: var(--background-modifier-hover);
             }
 
+            /* ───────────────────────────────────────────────────────────────────────
+               Chat Messages
+               ─────────────────────────────────────────────────────────────────────── */
+
             .chromadb-message {
                 padding: 10px 12px;
-                border-radius: 8px;
+                border-radius: var(--radius-m);
                 margin-bottom: 8px;
                 max-width: 85%;
+                font-size: 0.9em;
+                line-height: 1.4;
             }
 
             .chromadb-message-user {
@@ -857,75 +1012,112 @@ export class ChromaDBView extends ItemView {
 
             .chromadb-message-assistant {
                 background: var(--background-secondary);
+                border: 1px solid var(--background-modifier-border);
             }
 
             .chromadb-message-sources {
-                font-size: 11px;
+                font-size: 0.8em;
                 color: var(--text-muted);
-                margin-top: 6px;
+                margin-top: 8px;
+                padding-top: 8px;
+                border-top: 1px solid var(--background-modifier-border);
             }
 
+            /* ───────────────────────────────────────────────────────────────────────
+               Sync Tab
+               ─────────────────────────────────────────────────────────────────────── */
+
             .chromadb-sync-wrapper {
-                padding: 16px;
+                display: flex;
+                flex-direction: column;
+                height: 100%;
+                padding: 0;
+                position: relative;
             }
 
             .chromadb-sync-status {
-                margin-bottom: 20px;
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                padding: 8px 12px;
+                background: var(--background-secondary);
+                border-bottom: 1px solid var(--background-modifier-border);
             }
 
             .chromadb-status-row {
                 display: flex;
                 align-items: center;
                 gap: 8px;
-                margin-bottom: 8px;
             }
 
             .chromadb-status-dot {
-                width: 10px;
-                height: 10px;
+                width: 8px;
+                height: 8px;
                 border-radius: 50%;
+                flex-shrink: 0;
             }
 
             .chromadb-status-dot.enabled {
-                background: var(--color-green);
+                background: var(--text-success);
             }
 
             .chromadb-status-dot.disabled {
-                background: var(--color-red);
+                background: var(--text-error);
             }
 
             .chromadb-status-dot.syncing {
-                background: var(--color-yellow);
-                animation: pulse 1s infinite;
+                background: var(--text-warning);
+                animation: chromadb-pulse 1s infinite;
             }
 
-            @keyframes pulse {
+            @keyframes chromadb-pulse {
                 0%, 100% { opacity: 1; }
-                50% { opacity: 0.5; }
+                50% { opacity: 0.4; }
+            }
+
+            .chromadb-status-row span:last-child {
+                font-size: 0.85em;
+                color: var(--text-muted);
             }
 
             .chromadb-pending-count {
-                color: var(--text-muted);
-                font-size: 13px;
+                font-size: 0.85em;
+                font-weight: 500;
+                color: var(--text-warning);
             }
+
+            /* ───────────────────────────────────────────────────────────────────────
+               Sync Actions (Footer style)
+               ─────────────────────────────────────────────────────────────────────── */
 
             .chromadb-sync-actions {
                 display: flex;
-                flex-wrap: wrap;
                 gap: 8px;
-                margin-bottom: 20px;
+                padding: 12px;
+                border-bottom: 1px solid var(--background-modifier-border);
+                background: var(--background-primary);
             }
 
             .chromadb-action-btn {
-                padding: 8px 16px;
-                border: none;
-                border-radius: 4px;
+                flex: 1;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                gap: 6px;
+                padding: 8px 12px;
+                border-radius: var(--radius-m);
+                border: 1px solid var(--background-modifier-border);
                 background: var(--background-secondary);
+                color: var(--text-normal);
+                font-size: 0.85em;
+                font-weight: 500;
                 cursor: pointer;
+                transition: background 0.15s ease, border-color 0.15s ease;
             }
 
             .chromadb-action-btn:hover:not(:disabled) {
                 background: var(--background-modifier-hover);
+                border-color: var(--background-modifier-border-hover);
             }
 
             .chromadb-action-btn:disabled {
@@ -935,32 +1127,67 @@ export class ChromaDBView extends ItemView {
 
             .chromadb-action-btn-warning {
                 background: var(--background-modifier-error);
+                border-color: var(--background-modifier-error);
                 color: var(--text-on-accent);
             }
 
+            .chromadb-action-btn-warning:hover:not(:disabled) {
+                background: var(--text-error);
+                border-color: var(--text-error);
+            }
+
+            /* ───────────────────────────────────────────────────────────────────────
+               Sync Info Section
+               ─────────────────────────────────────────────────────────────────────── */
+
             .chromadb-sync-info {
-                color: var(--text-muted);
-                font-size: 12px;
+                flex: 1;
+                padding: 12px;
+                overflow-y: auto;
             }
 
             .chromadb-info-label {
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                padding: 8px 10px;
                 margin-bottom: 4px;
+                background: var(--background-secondary);
+                border-radius: var(--radius-s);
+                font-size: 0.85em;
+                color: var(--text-muted);
             }
 
-            .chromadb-settings-link {
-                margin-top: 16px;
-                padding-top: 12px;
-                border-top: 1px solid var(--background-modifier-border);
+            .chromadb-info-label:last-child {
+                margin-bottom: 0;
             }
 
-            .chromadb-settings-link a {
-                color: var(--text-accent);
-                text-decoration: none;
-                font-size: 13px;
+            /* ───────────────────────────────────────────────────────────────────────
+               Settings Button
+               ─────────────────────────────────────────────────────────────────────── */
+
+            .chromadb-settings-btn {
+                position: absolute;
+                top: 8px;
+                right: 8px;
+                padding: 4px;
+                border-radius: var(--radius-s);
+                color: var(--text-muted);
+                cursor: pointer;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                transition: background 0.15s ease, color 0.15s ease;
             }
 
-            .chromadb-settings-link a:hover {
-                text-decoration: underline;
+            .chromadb-settings-btn:hover {
+                background: var(--background-modifier-hover);
+                color: var(--text-normal);
+            }
+
+            .chromadb-settings-btn svg {
+                width: 16px;
+                height: 16px;
             }
         `;
         container.appendChild(style);
