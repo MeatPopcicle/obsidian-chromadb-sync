@@ -4,6 +4,7 @@
 
 import { App, Notice, PluginSettingTab, Setting } from "obsidian";
 import type ChromaDBSyncPlugin from "./main";
+import { FolderListSetting } from "./folder-suggest";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Settings Interface
@@ -14,6 +15,7 @@ export interface ChromaDBSyncSettings {
     debugEnabled:          boolean;
     chromaDbUrl:           string;
     collectionName:        string;
+    ollamaModel:           string;
     enablePeriodicSync:    boolean;
     syncIntervalMinutes:   number;
     chunkByHeaders:        boolean;
@@ -31,6 +33,7 @@ export const DEFAULT_SETTINGS: ChromaDBSyncSettings = {
     debugEnabled:          true,   // ON by default during development
     chromaDbUrl:           "http://10.10.10.136:8002",
     collectionName:        "",     // Empty = will use vault name
+    ollamaModel:           "",     // Empty = use backend default
     enablePeriodicSync:    false,  // OFF by default
     syncIntervalMinutes:   15,
     chunkByHeaders:        true,
@@ -85,21 +88,27 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
             });
         }
 
-        new Setting(containerEl)
+        // ─────────────────────────────────────────────────────────────────────
+        // Include Folders (with autocomplete)
+        // ─────────────────────────────────────────────────────────────────────
+        const includeFoldersSetting = new Setting(containerEl)
             .setName("Include folders")
-            .setDesc("Only sync files in these folders (comma-separated). Leave empty to sync entire vault.")
-            .addText((text) =>
-                text
-                    .setPlaceholder("Projects, Notes, Work")
-                    .setValue(this.plugin.settings.includeFolders.join(", "))
-                    .onChange(async (value) => {
-                        this.plugin.settings.includeFolders = value
-                            .split(",")
-                            .map((s) => s.trim())
-                            .filter((s) => s.length > 0);
-                        await this.plugin.saveSettings();
-                    })
-            );
+            .setDesc("Only sync files in these folders. Leave empty to sync entire vault.");
+
+        const includeFoldersContainer = includeFoldersSetting.settingEl.createEl("div", {
+            cls: "setting-item-control-full",
+        });
+
+        new FolderListSetting({
+            app:         this.app,
+            containerEl: includeFoldersContainer,
+            folders:     this.plugin.settings.includeFolders,
+            placeholder: "Type folder path...",
+            onChange:    async (folders) => {
+                this.plugin.settings.includeFolders = folders;
+                await this.plugin.saveSettings();
+            },
+        });
 
         // ═════════════════════════════════════════════════════════════════════
         // Connection Settings
@@ -132,6 +141,32 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                         await this.plugin.saveSettings();
                     })
             );
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Ollama Model Dropdown
+        // ─────────────────────────────────────────────────────────────────────
+        const ollamaSetting = new Setting(containerEl)
+            .setName("Ollama model")
+            .setDesc("Model to use for AI synthesis. Leave empty for backend default.")
+            .addDropdown((dropdown) => {
+                dropdown.addOption("", "(Backend default)");
+                dropdown.setValue(this.plugin.settings.ollamaModel);
+                dropdown.onChange(async (value) => {
+                    this.plugin.settings.ollamaModel = value;
+                    await this.plugin.saveSettings();
+                });
+
+                // Fetch models async and populate dropdown
+                this.plugin.chromaClient.getOllamaModels().then((result) => {
+                    for (const model of result.models) {
+                        dropdown.addOption(model.name, model.name);
+                    }
+                    // Re-set value after options are added
+                    dropdown.setValue(this.plugin.settings.ollamaModel);
+                }).catch(() => {
+                    // Ignore errors - dropdown will just have default option
+                });
+            });
 
         // ═════════════════════════════════════════════════════════════════════
         // Sync Settings
@@ -247,21 +282,27 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
 
         containerEl.createEl("h2", { text: "Exclusions" });
 
-        new Setting(containerEl)
+        // ─────────────────────────────────────────────────────────────────────
+        // Exclude Folders (with autocomplete)
+        // ─────────────────────────────────────────────────────────────────────
+        const excludeFoldersSetting = new Setting(containerEl)
             .setName("Exclude folders")
-            .setDesc("Folders to exclude from sync (comma-separated)")
-            .addText((text) =>
-                text
-                    .setPlaceholder(".obsidian, .trash")
-                    .setValue(this.plugin.settings.excludeFolders.join(", "))
-                    .onChange(async (value) => {
-                        this.plugin.settings.excludeFolders = value
-                            .split(",")
-                            .map((s) => s.trim())
-                            .filter((s) => s.length > 0);
-                        await this.plugin.saveSettings();
-                    })
-            );
+            .setDesc("Folders to exclude from sync.");
+
+        const excludeFoldersContainer = excludeFoldersSetting.settingEl.createEl("div", {
+            cls: "setting-item-control-full",
+        });
+
+        new FolderListSetting({
+            app:         this.app,
+            containerEl: excludeFoldersContainer,
+            folders:     this.plugin.settings.excludeFolders,
+            placeholder: "Type folder path...",
+            onChange:    async (folders) => {
+                this.plugin.settings.excludeFolders = folders;
+                await this.plugin.saveSettings();
+            },
+        });
 
         new Setting(containerEl)
             .setName("Exclude patterns")

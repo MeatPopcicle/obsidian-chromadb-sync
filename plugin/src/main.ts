@@ -7,6 +7,7 @@ import { ChromaDBSyncSettings, DEFAULT_SETTINGS, ChromaDBSyncSettingTab } from "
 import { ChromaDBClient } from "./chromadb-client";
 import { SyncManager } from "./sync-manager";
 import { DebugLogger } from "./debug-logger";
+import { ChromaDBView, VIEW_TYPE_CHROMADB } from "./chat-view";
 
 export default class ChromaDBSyncPlugin extends Plugin {
     settings:       ChromaDBSyncSettings;
@@ -47,8 +48,20 @@ export default class ChromaDBSyncPlugin extends Plugin {
         this.updateStatusBar();
 
         // ─────────────────────────────────────────────────────────────────────
-        // Ribbon icon - manual sync trigger
+        // Register sidebar view
         // ─────────────────────────────────────────────────────────────────────
+        this.registerView(
+            VIEW_TYPE_CHROMADB,
+            (leaf) => new ChromaDBView(leaf, this)
+        );
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Ribbon icons
+        // ─────────────────────────────────────────────────────────────────────
+        this.addRibbonIcon("brain", "ChromaDB Assistant", () => {
+            this.toggleView();
+        });
+
         this.addRibbonIcon("database", "Sync to ChromaDB", async () => {
             await this.runManualSync();
         });
@@ -135,6 +148,14 @@ export default class ChromaDBSyncPlugin extends Plugin {
             },
         });
 
+        this.addCommand({
+            id:   "toggle-chromadb-panel",
+            name: "Toggle ChromaDB panel",
+            callback: () => {
+                this.toggleView();
+            },
+        });
+
         // ─────────────────────────────────────────────────────────────────────
         // Settings tab
         // ─────────────────────────────────────────────────────────────────────
@@ -181,8 +202,32 @@ export default class ChromaDBSyncPlugin extends Plugin {
 
     async onunload() {
         this.stopPeriodicSync();
+        this.app.workspace.detachLeavesOfType(VIEW_TYPE_CHROMADB);
         this.logger.info("Plugin unloading");
         await this.logger.onunload();
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // View Toggle
+    // ─────────────────────────────────────────────────────────────────────────
+
+    async toggleView(): Promise<void> {
+        const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_CHROMADB);
+
+        if (leaves.length > 0) {
+            // View exists - close it
+            this.app.workspace.detachLeavesOfType(VIEW_TYPE_CHROMADB);
+        } else {
+            // View doesn't exist - create it in right sidebar
+            const leaf = this.app.workspace.getRightLeaf(false);
+            if (leaf) {
+                await leaf.setViewState({
+                    type:   VIEW_TYPE_CHROMADB,
+                    active: true,
+                });
+                this.app.workspace.revealLeaf(leaf);
+            }
+        }
     }
 
     async loadSettings() {
@@ -570,7 +615,8 @@ class SearchModal extends Modal {
         });
 
         try {
-            const result = await this.plugin.chromaClient.synthesize(query, 5);
+            const model = this.plugin.settings.ollamaModel || undefined;
+            const result = await this.plugin.chromaClient.synthesize(query, 5, model);
             this.resultsEl.empty();
 
             // ─────────────────────────────────────────────────────────────────

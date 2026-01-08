@@ -44,6 +44,17 @@ export interface SynthesizeResponse {
     token_count: number | null;
 }
 
+export interface OllamaModel {
+    name:        string;
+    size?:       number;
+    modified_at?: string;
+}
+
+export interface OllamaModelsResponse {
+    models:        OllamaModel[];
+    default_model: string;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Backend Client
 // ─────────────────────────────────────────────────────────────────────────────
@@ -394,6 +405,25 @@ export class ChromaDBClient {
 
         const result = response.json as SynthesizeResponse;
         this.log("Synthesize complete", { tokens: result.token_count });
+        return result;
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Ollama Models
+    // ─────────────────────────────────────────────────────────────────────────
+
+    async getOllamaModels(): Promise<OllamaModelsResponse> {
+        this.log("Fetching Ollama models");
+
+        const response = await this.request("/ollama/models");
+
+        if (response.status !== 200) {
+            this.logger?.error("Failed to fetch Ollama models", { status: response.status });
+            return { models: [], default_model: "llama3.2:latest" };
+        }
+
+        const result = response.json as OllamaModelsResponse;
+        this.log("Ollama models fetched", { count: result.models.length });
         return result;
     }
 

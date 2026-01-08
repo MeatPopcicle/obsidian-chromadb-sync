@@ -138,6 +138,52 @@ async def health_check():
 
 
 # ───────────────────────────────────────────────────────────────────────────────
+# Ollama Configuration
+# ───────────────────────────────────────────────────────────────────────────────
+
+class OllamaModel(BaseModel):
+    name:        str
+    size:        Optional[int] = None
+    modified_at: Optional[str] = None
+
+
+class OllamaModelsResponse(BaseModel):
+    models:        list[OllamaModel]
+    default_model: str
+
+
+@app.get("/ollama/models", response_model=OllamaModelsResponse)
+async def list_ollama_models():
+    """List available Ollama models."""
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.get(f"{OLLAMA_URL}/api/tags")
+            response.raise_for_status()
+            data = response.json()
+
+        models = []
+        for m in data.get("models", []):
+            models.append(OllamaModel(
+                name=m.get("name", ""),
+                size=m.get("size"),
+                modified_at=m.get("modified_at"),
+            ))
+
+        return OllamaModelsResponse(
+            models=models,
+            default_model=OLLAMA_MODEL,
+        )
+
+    except httpx.HTTPError as e:
+        logger.error(f"Failed to fetch Ollama models: {e}")
+        # Return empty list with default model on error
+        return OllamaModelsResponse(
+            models=[OllamaModel(name=OLLAMA_MODEL)],
+            default_model=OLLAMA_MODEL,
+        )
+
+
+# ───────────────────────────────────────────────────────────────────────────────
 # Collection Management
 # ───────────────────────────────────────────────────────────────────────────────
 
