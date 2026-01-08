@@ -59,6 +59,11 @@ export class ChromaDBView extends ItemView {
     filterTag:        string = "";
     syncRefreshTimer: number | null = null;
 
+    // Cached stats to avoid hammering the backend
+    private cachedStats: { chunkCount: number; folderTagCount: number } | null = null;
+    private statsLastFetched: number = 0;
+    private static STATS_CACHE_MS = 30000; // Refresh stats every 30 seconds
+
     constructor(leaf: WorkspaceLeaf, plugin: ChromaDBSyncPlugin) {
         super(leaf);
         this.plugin = plugin;
@@ -191,13 +196,13 @@ export class ChromaDBView extends ItemView {
                 break;
             case "sync":
                 this.renderSyncTab();
-                // Start auto-refresh for sync tab to update status
+                // Auto-refresh every 5 seconds (stats are cached for 30s to reduce backend load)
                 if (this.syncRefreshTimer === null) {
                     this.syncRefreshTimer = window.setInterval(() => {
                         if (this.activeTab === "sync") {
                             this.renderSyncTab();
                         }
-                    }, 1000);
+                    }, 5000);
                 }
                 break;
         }
@@ -726,21 +731,56 @@ export class ChromaDBView extends ItemView {
         const filesToSync = this.plugin.syncManager.getFilesToSync().length;
         this.createStatRow(dbStats, "Tracked files", String(filesToSync));
 
-        // Fetch async stats (only when not syncing)
-        if (!isSyncing) {
-            // Chunk count
-            this.plugin.chromaClient.getCollectionCount().then((count) => {
-                if (dbStats.isConnected) {
-                    this.createStatRow(dbStats, "Indexed chunks", String(count));
-                }
-            }).catch(() => {});
+        // Show cached stats immediately if available
+        if (this.cachedStats) {
+            this.createStatRow(dbStats, "Indexed chunks", String(this.cachedStats.chunkCount));
+            this.createStatRow(dbStats, "Folder tags", String(this.cachedStats.folderTagCount));
+        }
 
-            // Folder tags count
-            this.plugin.chromaClient.getFolderTags().then((tags) => {
-                if (dbStats.isConnected) {
+        // Fetch fresh stats only if cache is stale (and not syncing)
+        const now = Date.now();
+        const cacheExpired = (now - this.statsLastFetched) > ChromaDBView.STATS_CACHE_MS;
+
+        if (!isSyncing && cacheExpired) {
+            this.fetchStats(dbStats);
+        }
+    }
+
+    private async fetchStats(dbStats: HTMLElement): Promise<void> {
+        this.statsLastFetched = Date.now();
+
+        try {
+            const [chunkCount, tags] = await Promise.all([
+                this.plugin.chromaClient.getCollectionCount(),
+                this.plugin.chromaClient.getFolderTags(),
+            ]);
+
+            this.cachedStats = {
+                chunkCount,
+                folderTagCount: tags.length,
+            };
+
+            // Update display if element still exists and we don't already have stats shown
+            if (dbStats.isConnected) {
+                // Remove old stat rows for chunks/tags if they exist, then add new ones
+                const existingRows = dbStats.querySelectorAll(".chromadb-stat-row");
+                let hasChunks = false;
+                let hasTags = false;
+                existingRows.forEach((row) => {
+                    const label = row.querySelector(".chromadb-stat-label")?.textContent;
+                    if (label === "Indexed chunks") hasChunks = true;
+                    if (label === "Folder tags") hasTags = true;
+                });
+
+                if (!hasChunks) {
+                    this.createStatRow(dbStats, "Indexed chunks", String(chunkCount));
+                }
+                if (!hasTags) {
                     this.createStatRow(dbStats, "Folder tags", String(tags.length));
                 }
-            }).catch(() => {});
+            }
+        } catch {
+            // Ignore errors
         }
     }
 
