@@ -7,7 +7,7 @@ import { ChromaDBSyncSettings, DEFAULT_SETTINGS, ChromaDBSyncSettingTab } from "
 import { ChromaDBClient } from "./chromadb-client";
 import { SyncManager } from "./sync-manager";
 import { DebugLogger } from "./debug-logger";
-import { ChromaDBView, VIEW_TYPE_CHROMADB } from "./chat-view";
+import { ChromaDBView, VIEW_TYPE_CHROMADB, logActivity } from "./chat-view";
 
 export default class ChromaDBSyncPlugin extends Plugin {
     settings:       ChromaDBSyncSettings;
@@ -178,6 +178,7 @@ export default class ChromaDBSyncPlugin extends Plugin {
                 if (!this.settings.syncEnabled) return;
                 if (file instanceof TFile && this.isSupportedFile(file)) {
                     this.syncManager.markDeleted(file.path);
+                    logActivity("delete", `Queued delete: ${file.name}`);
                 }
             })
         );
@@ -188,6 +189,8 @@ export default class ChromaDBSyncPlugin extends Plugin {
                 if (file instanceof TFile && this.isSupportedFile(file)) {
                     this.syncManager.markDeleted(oldPath);
                     this.syncManager.markDirty(file);
+                    const oldName = oldPath.split("/").pop() || oldPath;
+                    logActivity("info", `File moved: ${oldName} → ${file.name}`);
                 }
             })
         );
@@ -425,14 +428,17 @@ export default class ChromaDBSyncPlugin extends Plugin {
         }
 
         new Notice(`Syncing ${count} modified file(s)...`);
+        logActivity("info", `Syncing ${count} modified file(s)...`);
         this.updateStatusBar();
 
         try {
             const synced = await this.syncManager.syncDirtyFiles();
             new Notice(`Synced ${synced} file(s) to ChromaDB`);
+            logActivity("sync", `Synced ${synced} modified file(s)`);
             this.updateStatusBar();
         } catch (error) {
             new Notice(`Sync failed: ${error.message}`);
+            logActivity("error", `Sync failed: ${error.message}`);
             console.error("ChromaDB sync error:", error);
         }
     }
@@ -450,6 +456,7 @@ export default class ChromaDBSyncPlugin extends Plugin {
         }
 
         new Notice(`Checking ${preview.length} files...`);
+        logActivity("info", `Full sync started: ${preview.length} files`);
         try {
             const result = await this.syncManager.syncAllFiles((current, total, fileName, synced, skipped) => {
                 if (this.statusBarItem) {
@@ -469,9 +476,11 @@ export default class ChromaDBSyncPlugin extends Plugin {
                 ? `Sync complete: ${parts.join(", ")}`
                 : "Sync complete: no changes";
             new Notice(message);
+            logActivity("sync", message);
             this.updateStatusBar();
         } catch (error) {
             new Notice(`Sync failed: ${error.message}`);
+            logActivity("error", `Full sync failed: ${error.message}`);
             console.error("ChromaDB sync error:", error);
             this.updateStatusBar();
         }

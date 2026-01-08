@@ -22,6 +22,27 @@ interface ChatMessage {
     sources?:  Array<{ source: string; filename: string; distance: number }>;
 }
 
+interface ActivityEntry {
+    timestamp: number;
+    type:      "sync" | "delete" | "query" | "error" | "info";
+    message:   string;
+}
+
+// Shared activity log (persists across view re-renders)
+const activityLog: ActivityEntry[] = [];
+const MAX_ACTIVITY_ENTRIES = 15;
+
+export function logActivity(type: ActivityEntry["type"], message: string): void {
+    activityLog.unshift({
+        timestamp: Date.now(),
+        type,
+        message,
+    });
+    if (activityLog.length > MAX_ACTIVITY_ENTRIES) {
+        activityLog.pop();
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // View Implementation
 // ─────────────────────────────────────────────────────────────────────────────
@@ -116,6 +137,9 @@ export class ChromaDBView extends ItemView {
     private renderTabBar(tabBar: HTMLElement): void {
         tabBar.empty();
 
+        // Tab buttons container
+        const tabsContainer = tabBar.createEl("div", { cls: "chromadb-tabs-container" });
+
         const tabs: Array<{ id: TabType; label: string; icon: string }> = [
             { id: "search", label: "Search",  icon: "search" },
             { id: "chat",   label: "Chat",    icon: "message-circle" },
@@ -123,7 +147,7 @@ export class ChromaDBView extends ItemView {
         ];
 
         for (const tab of tabs) {
-            const tabBtn = tabBar.createEl("button", {
+            const tabBtn = tabsContainer.createEl("button", {
                 cls: `chromadb-tab ${this.activeTab === tab.id ? "active" : ""}`,
                 text: tab.label,
             });
@@ -134,6 +158,15 @@ export class ChromaDBView extends ItemView {
                 this.renderContent();
             });
         }
+
+        // Settings icon (always visible)
+        const settingsBtn = tabBar.createEl("div", { cls: "chromadb-header-settings" });
+        setIcon(settingsBtn, "settings");
+        settingsBtn.setAttribute("aria-label", "Open settings");
+        settingsBtn.addEventListener("click", () => {
+            (this.app as any).setting.open();
+            (this.app as any).setting.openTabById("chromadb-sync");
+        });
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -271,9 +304,11 @@ export class ChromaDBView extends ItemView {
                 const model = this.plugin.settings.ollamaModel || undefined;
                 const result = await this.plugin.chromaClient.synthesize(query, 5, model, filterTag);
                 this.renderSynthesizedResult(result);
+                logActivity("query", `AI synthesis: "${query.slice(0, 30)}${query.length > 30 ? "..." : ""}"`);
             } else {
                 const results = await this.plugin.chromaClient.query(query, 10, filterTag);
                 this.renderSearchResults(results);
+                logActivity("query", `Search: "${query.slice(0, 30)}${query.length > 30 ? "..." : ""}" (${results.length} results)`);
             }
         } catch (error) {
             this.resultsEl.empty();
@@ -281,6 +316,7 @@ export class ChromaDBView extends ItemView {
                 cls:  "chromadb-error",
                 text: `Error: ${error.message}`,
             });
+            logActivity("error", `Search failed: ${error.message}`);
         }
     }
 
@@ -659,14 +695,29 @@ export class ChromaDBView extends ItemView {
             });
         }
 
-        // Settings button
-        const settingsBtn = wrapper.createEl("div", { cls: "chromadb-settings-btn" });
-        setIcon(settingsBtn, "settings");
-        settingsBtn.setAttribute("aria-label", "Open settings");
-        settingsBtn.addEventListener("click", () => {
-            (this.app as any).setting.open();
-            (this.app as any).setting.openTabById("chromadb-sync");
-        });
+        // Activity log section
+        if (activityLog.length > 0) {
+            const activitySection = wrapper.createEl("div", { cls: "chromadb-activity-section" });
+            activitySection.createEl("div", {
+                cls:  "chromadb-activity-header",
+                text: "Recent Activity",
+            });
+
+            const activityList = activitySection.createEl("div", { cls: "chromadb-activity-list" });
+
+            for (const entry of activityLog) {
+                const entryEl = activityList.createEl("div", { cls: `chromadb-activity-entry chromadb-activity-${entry.type}` });
+
+                const timeStr = this.formatTime(entry.timestamp);
+                entryEl.createEl("span", { cls: "chromadb-activity-time", text: timeStr });
+                entryEl.createEl("span", { cls: "chromadb-activity-msg", text: entry.message });
+            }
+        }
+    }
+
+    private formatTime(timestamp: number): string {
+        const date = new Date(timestamp);
+        return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -693,9 +744,16 @@ export class ChromaDBView extends ItemView {
 
             .chromadb-tab-bar {
                 display: flex;
-                gap: 4px;
+                align-items: center;
+                gap: 8px;
                 padding: 12px 12px 8px 12px;
                 border-bottom: 1px solid var(--background-modifier-border);
+            }
+
+            .chromadb-tabs-container {
+                display: flex;
+                flex: 1;
+                gap: 4px;
             }
 
             .chromadb-tab {
@@ -721,6 +779,23 @@ export class ChromaDBView extends ItemView {
                 background: var(--interactive-accent);
                 border-color: var(--interactive-accent);
                 color: var(--text-on-accent);
+            }
+
+            .chromadb-header-settings {
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                width: 28px;
+                height: 28px;
+                border-radius: var(--radius-s);
+                color: var(--text-muted);
+                cursor: pointer;
+                transition: background 0.15s ease, color 0.15s ease;
+            }
+
+            .chromadb-header-settings:hover {
+                background: var(--background-modifier-hover);
+                color: var(--text-normal);
             }
 
             .chromadb-content {
@@ -1163,31 +1238,72 @@ export class ChromaDBView extends ItemView {
             }
 
             /* ───────────────────────────────────────────────────────────────────────
-               Settings Button
+               Activity Log
                ─────────────────────────────────────────────────────────────────────── */
 
-            .chromadb-settings-btn {
-                position: absolute;
-                top: 8px;
-                right: 8px;
-                padding: 4px;
-                border-radius: var(--radius-s);
-                color: var(--text-muted);
-                cursor: pointer;
+            .chromadb-activity-section {
+                flex: 1;
                 display: flex;
-                align-items: center;
-                justify-content: center;
-                transition: background 0.15s ease, color 0.15s ease;
+                flex-direction: column;
+                min-height: 0;
+                padding: 0 12px 12px 12px;
             }
 
-            .chromadb-settings-btn:hover {
-                background: var(--background-modifier-hover);
-                color: var(--text-normal);
+            .chromadb-activity-header {
+                font-size: 0.8em;
+                font-weight: 600;
+                color: var(--text-muted);
+                text-transform: uppercase;
+                letter-spacing: 0.05em;
+                padding: 8px 0;
+                border-bottom: 1px solid var(--background-modifier-border);
+                margin-bottom: 8px;
             }
 
-            .chromadb-settings-btn svg {
-                width: 16px;
-                height: 16px;
+            .chromadb-activity-list {
+                flex: 1;
+                overflow-y: auto;
+            }
+
+            .chromadb-activity-entry {
+                display: flex;
+                gap: 8px;
+                padding: 6px 8px;
+                margin-bottom: 2px;
+                border-radius: var(--radius-s);
+                background: var(--background-secondary);
+                font-size: 0.8em;
+            }
+
+            .chromadb-activity-time {
+                color: var(--text-faint);
+                white-space: nowrap;
+                font-family: var(--font-monospace);
+                font-size: 0.9em;
+            }
+
+            .chromadb-activity-msg {
+                color: var(--text-muted);
+                flex: 1;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+
+            .chromadb-activity-sync .chromadb-activity-msg {
+                color: var(--text-success);
+            }
+
+            .chromadb-activity-delete .chromadb-activity-msg {
+                color: var(--text-warning);
+            }
+
+            .chromadb-activity-error .chromadb-activity-msg {
+                color: var(--text-error);
+            }
+
+            .chromadb-activity-query .chromadb-activity-msg {
+                color: var(--text-accent);
             }
         `;
         container.appendChild(style);
