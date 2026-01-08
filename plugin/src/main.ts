@@ -2,7 +2,7 @@
 // ChromaDB Sync - Obsidian Plugin
 // ════════════════════════════════════════════════════════════════════════════
 
-import { App, Modal, Plugin, Notice, Setting, TFile } from "obsidian";
+import { App, Modal, Plugin, Notice, Setting, TFile, TFolder, Menu } from "obsidian";
 import { ChromaDBSyncSettings, DEFAULT_SETTINGS, ChromaDBSyncSettingTab } from "./settings";
 import { ChromaDBClient } from "./chromadb-client";
 import { SyncManager } from "./sync-manager";
@@ -188,6 +188,44 @@ export default class ChromaDBSyncPlugin extends Plugin {
                 if (file instanceof TFile && file.extension === "md") {
                     this.syncManager.markDeleted(oldPath);
                     this.syncManager.markDirty(file);
+                }
+            })
+        );
+
+        // ─────────────────────────────────────────────────────────────────────
+        // File explorer context menu
+        // ─────────────────────────────────────────────────────────────────────
+        this.registerEvent(
+            this.app.workspace.on("file-menu", (menu: Menu, file) => {
+                if (file instanceof TFolder) {
+                    const folderPath = file.path;
+                    const isIncluded = this.settings.includeFolders.includes(folderPath);
+
+                    if (isIncluded) {
+                        menu.addItem((item) => {
+                            item.setTitle("Remove from ChromaDB sync")
+                                .setIcon("folder-minus")
+                                .onClick(async () => {
+                                    this.settings.includeFolders = this.settings.includeFolders.filter(
+                                        (f) => f !== folderPath
+                                    );
+                                    await this.saveSettings();
+                                    new Notice(`Removed from sync: ${folderPath}`);
+                                });
+                        });
+                    } else {
+                        menu.addItem((item) => {
+                            item.setTitle("Add to ChromaDB sync")
+                                .setIcon("folder-plus")
+                                .onClick(async () => {
+                                    if (!this.settings.includeFolders.includes(folderPath)) {
+                                        this.settings.includeFolders.push(folderPath);
+                                        await this.saveSettings();
+                                        new Notice(`Added to sync: ${folderPath}`);
+                                    }
+                                });
+                        });
+                    }
                 }
             })
         );
