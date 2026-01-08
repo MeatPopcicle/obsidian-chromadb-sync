@@ -211,6 +211,14 @@ export default class ChromaDBSyncPlugin extends Plugin {
                         ? this.settings.includeFolders.some((f) => folderPath.startsWith(f + "/") || folderPath === f)
                         : true;
 
+                    // Check if we'll add any items
+                    const hasItems = isExplicitlyIncluded ||
+                        (whitelistMode && !isExplicitlyIncluded && !isExplicitlyExcluded) ||
+                        isExplicitlyExcluded ||
+                        (isInSyncScope && !isExplicitlyExcluded && !isExplicitlyIncluded);
+
+                    if (hasItems) menu.addSeparator();
+
                     // ─────────────────────────────────────────────────────────
                     // "Remove from sync" - only if explicitly in includeFolders
                     // ─────────────────────────────────────────────────────────
@@ -284,6 +292,8 @@ export default class ChromaDBSyncPlugin extends Plugin {
                                 });
                         });
                     }
+
+                    if (hasItems) menu.addSeparator();
                 } else if (file instanceof TFile) {
                     // Only show options for supported file types
                     if (!this.isSupportedFile(file)) return;
@@ -298,6 +308,11 @@ export default class ChromaDBSyncPlugin extends Plugin {
                     const isExcludedByPattern = this.settings.excludePatterns.some((p) =>
                         filePath.includes(p) || fileName === p
                     );
+
+                    // Check if we'll add any items
+                    const hasFileItems = isExcludedByPattern || (fileInSyncScope && !isExcludedByPattern);
+
+                    if (hasFileItems) menu.addSeparator();
 
                     // ─────────────────────────────────────────────────────────
                     // "Remove from exclusions" - only if excluded by pattern
@@ -330,6 +345,8 @@ export default class ChromaDBSyncPlugin extends Plugin {
                                 });
                         });
                     }
+
+                    if (hasFileItems) menu.addSeparator();
                 }
             })
         );
