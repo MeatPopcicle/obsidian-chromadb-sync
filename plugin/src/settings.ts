@@ -88,6 +88,12 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
             });
         }
 
+        // ═════════════════════════════════════════════════════════════════════
+        // Folder Filtering
+        // ═════════════════════════════════════════════════════════════════════
+
+        containerEl.createEl("h2", { text: "Folder Filtering" });
+
         // ─────────────────────────────────────────────────────────────────────
         // Include Folders (with autocomplete)
         // ─────────────────────────────────────────────────────────────────────
@@ -109,6 +115,44 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                 await this.plugin.saveSettings();
             },
         });
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Exclude Folders (with autocomplete)
+        // ─────────────────────────────────────────────────────────────────────
+        const excludeFoldersSetting = new Setting(containerEl)
+            .setName("Exclude folders")
+            .setDesc("Folders to exclude from sync.");
+
+        const excludeFoldersContainer = excludeFoldersSetting.settingEl.createEl("div", {
+            cls: "setting-item-control-full",
+        });
+
+        new FolderListSetting({
+            app:         this.app,
+            containerEl: excludeFoldersContainer,
+            folders:     this.plugin.settings.excludeFolders,
+            placeholder: "Type folder path...",
+            onChange:    async (folders) => {
+                this.plugin.settings.excludeFolders = folders;
+                await this.plugin.saveSettings();
+            },
+        });
+
+        new Setting(containerEl)
+            .setName("Exclude patterns")
+            .setDesc("File patterns to exclude (comma-separated, e.g., **/daily/*.md)")
+            .addText((text) =>
+                text
+                    .setPlaceholder("**/templates/*.md")
+                    .setValue(this.plugin.settings.excludePatterns.join(", "))
+                    .onChange(async (value) => {
+                        this.plugin.settings.excludePatterns = value
+                            .split(",")
+                            .map((s) => s.trim())
+                            .filter((s) => s.length > 0);
+                        await this.plugin.saveSettings();
+                    })
+            );
 
         // ═════════════════════════════════════════════════════════════════════
         // Connection Settings
@@ -277,50 +321,6 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
             );
 
         // ═════════════════════════════════════════════════════════════════════
-        // Exclusions
-        // ═════════════════════════════════════════════════════════════════════
-
-        containerEl.createEl("h2", { text: "Exclusions" });
-
-        // ─────────────────────────────────────────────────────────────────────
-        // Exclude Folders (with autocomplete)
-        // ─────────────────────────────────────────────────────────────────────
-        const excludeFoldersSetting = new Setting(containerEl)
-            .setName("Exclude folders")
-            .setDesc("Folders to exclude from sync.");
-
-        const excludeFoldersContainer = excludeFoldersSetting.settingEl.createEl("div", {
-            cls: "setting-item-control-full",
-        });
-
-        new FolderListSetting({
-            app:         this.app,
-            containerEl: excludeFoldersContainer,
-            folders:     this.plugin.settings.excludeFolders,
-            placeholder: "Type folder path...",
-            onChange:    async (folders) => {
-                this.plugin.settings.excludeFolders = folders;
-                await this.plugin.saveSettings();
-            },
-        });
-
-        new Setting(containerEl)
-            .setName("Exclude patterns")
-            .setDesc("File patterns to exclude (comma-separated, e.g., **/daily/*.md)")
-            .addText((text) =>
-                text
-                    .setPlaceholder("**/templates/*.md")
-                    .setValue(this.plugin.settings.excludePatterns.join(", "))
-                    .onChange(async (value) => {
-                        this.plugin.settings.excludePatterns = value
-                            .split(",")
-                            .map((s) => s.trim())
-                            .filter((s) => s.length > 0);
-                        await this.plugin.saveSettings();
-                    })
-            );
-
-        // ═════════════════════════════════════════════════════════════════════
         // Actions
         // ═════════════════════════════════════════════════════════════════════
 
@@ -365,6 +365,87 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                     await this.plugin.runFullSync();
                 })
             );
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Purge Collection (Dangerous)
+        // ─────────────────────────────────────────────────────────────────────
+        const collectionName = this.plugin.getCollectionName();
+        const purgeSetting = new Setting(containerEl)
+            .setName("Purge collection")
+            .setDesc(`Permanently delete all data in "${collectionName}". This cannot be undone.`);
+
+        purgeSetting.descEl.addClass("mod-warning");
+
+        let purgeConfirmStep = 0;
+        let purgeBtn: HTMLButtonElement;
+
+        purgeSetting.addButton((btn) => {
+            purgeBtn = btn.buttonEl;
+            btn.setButtonText("Purge")
+                .setWarning()
+                .onClick(async () => {
+                    if (purgeConfirmStep === 0) {
+                        // First click: show "Are you sure?"
+                        purgeConfirmStep = 1;
+                        btn.setButtonText("Are you sure?");
+                        // Reset after 3 seconds if not clicked
+                        setTimeout(() => {
+                            if (purgeConfirmStep === 1) {
+                                purgeConfirmStep = 0;
+                                btn.setButtonText("Purge");
+                            }
+                        }, 3000);
+                    } else if (purgeConfirmStep === 1) {
+                        // Second click: show "Type collection name"
+                        purgeConfirmStep = 2;
+                        btn.setButtonText("CONFIRM");
+
+                        // Create inline input for collection name confirmation
+                        const confirmInput = purgeSetting.controlEl.createEl("input", {
+                            type:        "text",
+                            placeholder: `Type "${collectionName}" to confirm`,
+                            cls:         "purge-confirm-input",
+                        });
+                        confirmInput.style.marginRight = "8px";
+                        confirmInput.style.width = "200px";
+                        purgeSetting.controlEl.insertBefore(confirmInput, purgeBtn);
+                        confirmInput.focus();
+
+                        // Update button handler for final confirmation
+                        const originalOnClick = btn.buttonEl.onclick;
+                        btn.buttonEl.onclick = async () => {
+                            if (confirmInput.value === collectionName) {
+                                try {
+                                    await this.plugin.chromaClient.deleteCollection();
+                                    new Notice(`Purged collection: ${collectionName}`);
+                                    confirmInput.remove();
+                                    purgeConfirmStep = 0;
+                                    btn.setButtonText("Purge");
+                                    btn.buttonEl.onclick = originalOnClick;
+                                } catch (e) {
+                                    new Notice(`Failed to purge: ${e.message}`);
+                                }
+                            } else {
+                                new Notice("Collection name doesn't match. Purge cancelled.");
+                                confirmInput.remove();
+                                purgeConfirmStep = 0;
+                                btn.setButtonText("Purge");
+                                btn.buttonEl.onclick = originalOnClick;
+                            }
+                        };
+
+                        // Reset on escape
+                        confirmInput.addEventListener("keydown", (e) => {
+                            if (e.key === "Escape") {
+                                confirmInput.remove();
+                                purgeConfirmStep = 0;
+                                btn.setButtonText("Purge");
+                                btn.buttonEl.onclick = originalOnClick;
+                            }
+                        });
+                    }
+                });
+        });
 
         // ═════════════════════════════════════════════════════════════════════
         // Debug
