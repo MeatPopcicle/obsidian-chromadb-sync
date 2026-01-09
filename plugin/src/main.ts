@@ -327,6 +327,8 @@ export default class ChromaDBSyncPlugin extends Plugin {
         // Status bar
         // ─────────────────────────────────────────────────────────────────────
         this.statusBarItem = this.addStatusBarItem();
+        this.statusBarItem.addClass("chromadb-status-bar");
+        this.setupStatusBarHandlers();
         this.updateStatusBar();
 
         // ─────────────────────────────────────────────────────────────────────
@@ -759,20 +761,96 @@ export default class ChromaDBSyncPlugin extends Plugin {
     // Status Bar
     // ─────────────────────────────────────────────────────────────────────────
 
+    private setupStatusBarHandlers(): void {
+        if (!this.statusBarItem) return;
+
+        // Left-click: open panel (if enabled)
+        this.statusBarItem.addEventListener("click", (e) => {
+            if (this.settings.statusBarClickOpensPanel) {
+                this.toggleView();
+            }
+        });
+
+        // Right-click: context menu
+        this.statusBarItem.addEventListener("contextmenu", (e) => {
+            e.preventDefault();
+            this.showStatusBarMenu(e);
+        });
+
+        // Cursor style
+        this.statusBarItem.style.cursor = "pointer";
+    }
+
+    private showStatusBarMenu(e: MouseEvent): void {
+        const menu = new Menu();
+
+        if (this.syncManager.isCurrentlySyncing()) {
+            menu.addItem((item) => {
+                item.setTitle("Stop sync")
+                    .setIcon("square")
+                    .onClick(() => {
+                        this.syncManager.requestCancel();
+                        new Notice("Stopping sync...");
+                    });
+            });
+        } else {
+            menu.addItem((item) => {
+                item.setTitle("Sync modified files")
+                    .setIcon("refresh-cw")
+                    .onClick(async () => {
+                        await this.runManualSync();
+                    });
+            });
+
+            menu.addItem((item) => {
+                item.setTitle("Full sync")
+                    .setIcon("hard-drive-upload")
+                    .onClick(async () => {
+                        await this.runFullSync();
+                    });
+            });
+        }
+
+        menu.addSeparator();
+
+        menu.addItem((item) => {
+            item.setTitle("Open ChromaDB panel")
+                .setIcon("panel-right")
+                .onClick(() => {
+                    this.toggleView();
+                });
+        });
+
+        menu.addItem((item) => {
+            item.setTitle("Settings")
+                .setIcon("settings")
+                .onClick(() => {
+                    // Open plugin settings
+                    (this.app as any).setting.open();
+                    (this.app as any).setting.openTabById("chromadb-sync");
+                });
+        });
+
+        menu.showAtMouseEvent(e);
+    }
+
     updateStatusBar(): void {
         if (!this.statusBarItem) return;
 
         if (!this.settings.syncEnabled) {
-            this.statusBarItem.setText("ChromaDB: OFF");
-            this.statusBarItem.setAttribute("aria-label", "ChromaDB sync is disabled");
+            this.statusBarItem.setText("⏸ ChromaDB");
+            this.statusBarItem.setAttribute("aria-label", "ChromaDB sync is disabled. Right-click for options.");
+        } else if (this.syncManager.isCurrentlySyncing()) {
+            this.statusBarItem.setText("⟳ Syncing...");
+            this.statusBarItem.setAttribute("aria-label", "Sync in progress. Right-click to stop.");
         } else {
             const dirtyCount = this.syncManager.getDirtyCount();
             if (dirtyCount > 0) {
-                this.statusBarItem.setText(`ChromaDB: ${dirtyCount} pending`);
-                this.statusBarItem.setAttribute("aria-label", `${dirtyCount} files waiting to sync`);
+                this.statusBarItem.setText(`● ${dirtyCount} pending`);
+                this.statusBarItem.setAttribute("aria-label", `${dirtyCount} files waiting to sync. Right-click for options.`);
             } else {
-                this.statusBarItem.setText("ChromaDB: idle");
-                this.statusBarItem.setAttribute("aria-label", "ChromaDB sync is enabled and idle");
+                this.statusBarItem.setText("✓ ChromaDB");
+                this.statusBarItem.setAttribute("aria-label", "ChromaDB sync idle. Right-click for options.");
             }
         }
     }

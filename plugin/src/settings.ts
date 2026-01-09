@@ -35,6 +35,7 @@ export interface ChromaDBSyncSettings {
     batchSyncDelayMs:      number;
     pdfChunkSize:          number;
     pdfChunkOverlap:       number;
+    statusBarClickOpensPanel: boolean;
 }
 
 export const DEFAULT_SETTINGS: ChromaDBSyncSettings = {
@@ -62,6 +63,7 @@ export const DEFAULT_SETTINGS: ChromaDBSyncSettings = {
     batchSyncDelayMs:      2000,
     pdfChunkSize:          1000,
     pdfChunkOverlap:       200,
+    statusBarClickOpensPanel: true,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -293,6 +295,21 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                     .setDynamicTooltip()
                     .onChange(async (value) => {
                         this.plugin.settings.batchSyncDelayMs = value * 1000;
+                        await this.plugin.saveSettings();
+                    })
+            );
+
+        // Status bar header
+        connectionSection.contentEl.createEl("h4", { text: "Status Bar" });
+
+        new Setting(connectionSection.contentEl)
+            .setName("Click to open panel")
+            .setDesc("Left-click the status bar to open ChromaDB panel. Right-click always shows menu.")
+            .addToggle((toggle) =>
+                toggle
+                    .setValue(this.plugin.settings.statusBarClickOpensPanel)
+                    .onChange(async (value) => {
+                        this.plugin.settings.statusBarClickOpensPanel = value;
                         await this.plugin.saveSettings();
                     })
             );
