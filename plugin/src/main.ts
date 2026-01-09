@@ -215,7 +215,7 @@ export default class ChromaDBSyncPlugin extends Plugin {
                     const hasItems = isExplicitlyIncluded ||
                         (whitelistMode && !isExplicitlyIncluded && !isExplicitlyExcluded) ||
                         isExplicitlyExcluded ||
-                        (isInSyncScope && !isExplicitlyExcluded && !isExplicitlyIncluded);
+                        (!isExplicitlyExcluded && !isExplicitlyIncluded);
 
                     if (hasItems) menu.addSeparator();
 
@@ -279,9 +279,10 @@ export default class ChromaDBSyncPlugin extends Plugin {
                     }
 
                     // ─────────────────────────────────────────────────────────
-                    // "Exclude from sync" - only if in sync scope and not already excluded
+                    // "Exclude from sync" - available for any folder not already excluded/included
+                    // (allows preemptive blacklisting even if folder isn't currently in sync scope)
                     // ─────────────────────────────────────────────────────────
-                    if (isInSyncScope && !isExplicitlyExcluded && !isExplicitlyIncluded) {
+                    if (!isExplicitlyExcluded && !isExplicitlyIncluded) {
                         menu.addItem((item) => {
                             item.setTitle("Exclude from ChromaDB sync")
                                 .setIcon("folder-x")
