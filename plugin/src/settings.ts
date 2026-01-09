@@ -426,7 +426,20 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
         });
 
         new Setting(taggingSection.contentEl)
-            .setName("Additional tags")
+            .setName("Folder tags")
+            .setDesc("Tags applied to all files in a folder (and subfolders). Format: folder: tag1, tag2")
+            .addTextArea((text) =>
+                text
+                    .setPlaceholder("Projects: work, active\nArchive: archived")
+                    .setValue(this.formatFileTags(this.plugin.settings.folderTags))
+                    .onChange(async (value) => {
+                        this.plugin.settings.folderTags = this.parseFileTags(value);
+                        await this.plugin.saveSettings();
+                    })
+            );
+
+        new Setting(taggingSection.contentEl)
+            .setName("Additional file tags")
             .setDesc("Add extra tags to specific files. Format: path: tag1, tag2 (one per line)")
             .addTextArea((text) =>
                 text
