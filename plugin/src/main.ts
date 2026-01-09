@@ -9,6 +9,186 @@ import { SyncManager } from "./sync-manager";
 import { DebugLogger } from "./debug-logger";
 import { ChromaDBView, VIEW_TYPE_CHROMADB, logActivity } from "./chat-view";
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Tag Editor Modal
+// ─────────────────────────────────────────────────────────────────────────────
+
+class TagEditorModal extends Modal {
+    private filePath:     string;
+    private settings:     ChromaDBSyncSettings;
+    private onSave:       (fileTags: Record<string, string[]>, fileTagOverrides: Record<string, string[]>) => Promise<void>;
+    private currentTags:  string[];
+    private isOverride:   boolean;
+
+    constructor(
+        app:      App,
+        filePath: string,
+        settings: ChromaDBSyncSettings,
+        onSave:   (fileTags: Record<string, string[]>, fileTagOverrides: Record<string, string[]>) => Promise<void>
+    ) {
+        super(app);
+        this.filePath = filePath;
+        this.settings = settings;
+        this.onSave   = onSave;
+
+        // Check if file has override tags or additional tags
+        const overrideTags = settings.fileTagOverrides?.[filePath] || [];
+        const additionalTags = settings.fileTags?.[filePath] || [];
+
+        if (overrideTags.length > 0) {
+            this.currentTags = [...overrideTags];
+            this.isOverride = true;
+        } else {
+            this.currentTags = [...additionalTags];
+            this.isOverride = false;
+        }
+    }
+
+    onOpen() {
+        const { contentEl } = this;
+        contentEl.empty();
+        contentEl.addClass("chromadb-tag-modal");
+
+        contentEl.createEl("h2", { text: "Manage ChromaDB Tags" });
+        contentEl.createEl("p", {
+            text: this.filePath,
+            cls:  "chromadb-tag-modal-path",
+        });
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Mode toggle
+        // ─────────────────────────────────────────────────────────────────────
+        new Setting(contentEl)
+            .setName("Override auto-derived tags")
+            .setDesc("When enabled, these tags replace the auto-derived folder tag entirely")
+            .addToggle((toggle) =>
+                toggle
+                    .setValue(this.isOverride)
+                    .onChange((value) => {
+                        this.isOverride = value;
+                    })
+            );
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Tag input
+        // ─────────────────────────────────────────────────────────────────────
+        const tagInputSetting = new Setting(contentEl)
+            .setName("Tags")
+            .setDesc("Enter tags separated by commas");
+
+        const tagInput = tagInputSetting.controlEl.createEl("input", {
+            type:  "text",
+            value: this.currentTags.join(", "),
+            cls:   "chromadb-tag-input",
+        });
+        tagInput.style.width = "100%";
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Buttons
+        // ─────────────────────────────────────────────────────────────────────
+        const buttonRow = contentEl.createEl("div", { cls: "chromadb-tag-modal-buttons" });
+
+        const saveBtn = buttonRow.createEl("button", { text: "Save", cls: "mod-cta" });
+        const clearBtn = buttonRow.createEl("button", { text: "Clear Tags" });
+        const cancelBtn = buttonRow.createEl("button", { text: "Cancel" });
+
+        saveBtn.addEventListener("click", async () => {
+            const tags = tagInput.value
+                .split(",")
+                .map((t) => t.trim().toLowerCase())
+                .filter((t) => t.length > 0);
+
+            await this.saveTags(tags);
+            this.close();
+        });
+
+        clearBtn.addEventListener("click", async () => {
+            await this.saveTags([]);
+            this.close();
+        });
+
+        cancelBtn.addEventListener("click", () => {
+            this.close();
+        });
+
+        // Focus input
+        tagInput.focus();
+
+        // Add styles
+        this.addStyles();
+    }
+
+    private async saveTags(tags: string[]): Promise<void> {
+        const fileTags = { ...this.settings.fileTags };
+        const fileTagOverrides = { ...this.settings.fileTagOverrides };
+
+        // Clear both first
+        delete fileTags[this.filePath];
+        delete fileTagOverrides[this.filePath];
+
+        // Set in appropriate place based on mode
+        if (tags.length > 0) {
+            if (this.isOverride) {
+                fileTagOverrides[this.filePath] = tags;
+            } else {
+                fileTags[this.filePath] = tags;
+            }
+        }
+
+        await this.onSave(fileTags, fileTagOverrides);
+    }
+
+    private addStyles(): void {
+        if (document.getElementById("chromadb-tag-modal-styles")) {
+            return;
+        }
+
+        const style = document.createElement("style");
+        style.id = "chromadb-tag-modal-styles";
+        style.textContent = `
+            .chromadb-tag-modal {
+                padding: 20px;
+            }
+
+            .chromadb-tag-modal-path {
+                font-family: var(--font-monospace);
+                font-size: 12px;
+                color: var(--text-muted);
+                margin-bottom: 16px;
+                word-break: break-all;
+            }
+
+            .chromadb-tag-input {
+                padding: 8px;
+                border: 1px solid var(--background-modifier-border);
+                border-radius: 4px;
+                font-size: 14px;
+            }
+
+            .chromadb-tag-modal-buttons {
+                display: flex;
+                gap: 8px;
+                justify-content: flex-end;
+                margin-top: 20px;
+            }
+
+            .chromadb-tag-modal-buttons button {
+                padding: 8px 16px;
+            }
+        `;
+        document.head.appendChild(style);
+    }
+
+    onClose() {
+        const { contentEl } = this;
+        contentEl.empty();
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Main Plugin
+// ─────────────────────────────────────────────────────────────────────────────
+
 export default class ChromaDBSyncPlugin extends Plugin {
     settings:       ChromaDBSyncSettings;
     syncManager:    SyncManager;
@@ -346,6 +526,30 @@ export default class ChromaDBSyncPlugin extends Plugin {
                                 });
                         });
                     }
+
+                    // ─────────────────────────────────────────────────────────
+                    // "Manage tags" - for any supported file
+                    // ─────────────────────────────────────────────────────────
+                    const hasTags = (this.settings.fileTags?.[file.path]?.length > 0) ||
+                                   (this.settings.fileTagOverrides?.[file.path]?.length > 0);
+
+                    menu.addItem((item) => {
+                        item.setTitle(hasTags ? "Edit ChromaDB tags..." : "Add ChromaDB tags...")
+                            .setIcon("tag")
+                            .onClick(() => {
+                                new TagEditorModal(
+                                    this.app,
+                                    file.path,
+                                    this.settings,
+                                    async (fileTags, fileTagOverrides) => {
+                                        this.settings.fileTags = fileTags;
+                                        this.settings.fileTagOverrides = fileTagOverrides;
+                                        await this.saveSettings();
+                                        new Notice("Tags updated");
+                                    }
+                                ).open();
+                            });
+                    });
 
                     if (hasFileItems) menu.addSeparator();
                 }

@@ -184,6 +184,118 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
         }
 
         // ═════════════════════════════════════════════════════════════════════
+        // Connection & Sync (right after enable - first thing to configure)
+        // ═════════════════════════════════════════════════════════════════════
+
+        const connectionSection = createCollapsibleSection(containerEl, "Connection & Sync");
+        this.sections.push(connectionSection);
+
+        new Setting(connectionSection.contentEl)
+            .setName("Backend URL")
+            .setDesc("URL of the obsidian-sync backend API")
+            .addText((text) =>
+                text
+                    .setPlaceholder("http://localhost:8002")
+                    .setValue(this.plugin.settings.chromaDbUrl)
+                    .onChange(async (value) => {
+                        this.plugin.settings.chromaDbUrl = value;
+                        await this.plugin.saveSettings();
+                    })
+            );
+
+        new Setting(connectionSection.contentEl)
+            .setName("Collection name")
+            .setDesc("ChromaDB collection name. Leave empty to use vault name.")
+            .addText((text) =>
+                text
+                    .setPlaceholder(this.plugin.getVaultName())
+                    .setValue(this.plugin.settings.collectionName)
+                    .onChange(async (value) => {
+                        this.plugin.settings.collectionName = value;
+                        await this.plugin.saveSettings();
+                    })
+            );
+
+        new Setting(connectionSection.contentEl)
+            .setName("Ollama model")
+            .setDesc("Model for AI synthesis. Leave empty for backend default.")
+            .addDropdown((dropdown) => {
+                dropdown.addOption("", "(Backend default)");
+                dropdown.setValue(this.plugin.settings.ollamaModel);
+                dropdown.onChange(async (value) => {
+                    this.plugin.settings.ollamaModel = value;
+                    await this.plugin.saveSettings();
+                });
+
+                this.plugin.chromaClient.getOllamaModels().then((result) => {
+                    for (const model of result.models) {
+                        dropdown.addOption(model.name, model.name);
+                    }
+                    dropdown.setValue(this.plugin.settings.ollamaModel);
+                }).catch(() => {});
+            });
+
+        // Sync timing header
+        connectionSection.contentEl.createEl("h4", { text: "Automatic Sync" });
+
+        new Setting(connectionSection.contentEl)
+            .setName("Enable periodic sync")
+            .setDesc("Automatically sync modified files at regular intervals")
+            .addToggle((toggle) =>
+                toggle
+                    .setValue(this.plugin.settings.enablePeriodicSync)
+                    .onChange(async (value) => {
+                        this.plugin.settings.enablePeriodicSync = value;
+                        await this.plugin.saveSettings();
+                    })
+            );
+
+        new Setting(connectionSection.contentEl)
+            .setName("Sync interval (minutes)")
+            .setDesc("How often to sync modified files")
+            .addSlider((slider) =>
+                slider
+                    .setLimits(1, 60, 1)
+                    .setValue(this.plugin.settings.syncIntervalMinutes)
+                    .setDynamicTooltip()
+                    .onChange(async (value) => {
+                        this.plugin.settings.syncIntervalMinutes = value;
+                        await this.plugin.saveSettings();
+                    })
+            );
+
+        // Batch settings header
+        connectionSection.contentEl.createEl("h4", { text: "Performance" });
+
+        new Setting(connectionSection.contentEl)
+            .setName("Batch size")
+            .setDesc("Files per batch (lower = gentler on system)")
+            .addSlider((slider) =>
+                slider
+                    .setLimits(5, 50, 5)
+                    .setValue(this.plugin.settings.batchSyncSize)
+                    .setDynamicTooltip()
+                    .onChange(async (value) => {
+                        this.plugin.settings.batchSyncSize = value;
+                        await this.plugin.saveSettings();
+                    })
+            );
+
+        new Setting(connectionSection.contentEl)
+            .setName("Batch delay (seconds)")
+            .setDesc("Pause between batches during full sync")
+            .addSlider((slider) =>
+                slider
+                    .setLimits(0, 10, 1)
+                    .setValue(Math.round(this.plugin.settings.batchSyncDelayMs / 1000))
+                    .setDynamicTooltip()
+                    .onChange(async (value) => {
+                        this.plugin.settings.batchSyncDelayMs = value * 1000;
+                        await this.plugin.saveSettings();
+                    })
+            );
+
+        // ═════════════════════════════════════════════════════════════════════
         // Content Selection (folders + files)
         // ═════════════════════════════════════════════════════════════════════
 
@@ -333,118 +445,6 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                     .setValue(this.formatFileTags(this.plugin.settings.fileTagOverrides))
                     .onChange(async (value) => {
                         this.plugin.settings.fileTagOverrides = this.parseFileTags(value);
-                        await this.plugin.saveSettings();
-                    })
-            );
-
-        // ═════════════════════════════════════════════════════════════════════
-        // Connection & Sync
-        // ═════════════════════════════════════════════════════════════════════
-
-        const connectionSection = createCollapsibleSection(containerEl, "Connection & Sync");
-        this.sections.push(connectionSection);
-
-        new Setting(connectionSection.contentEl)
-            .setName("Backend URL")
-            .setDesc("URL of the obsidian-sync backend API")
-            .addText((text) =>
-                text
-                    .setPlaceholder("http://localhost:8002")
-                    .setValue(this.plugin.settings.chromaDbUrl)
-                    .onChange(async (value) => {
-                        this.plugin.settings.chromaDbUrl = value;
-                        await this.plugin.saveSettings();
-                    })
-            );
-
-        new Setting(connectionSection.contentEl)
-            .setName("Collection name")
-            .setDesc("ChromaDB collection name. Leave empty to use vault name.")
-            .addText((text) =>
-                text
-                    .setPlaceholder(this.plugin.getVaultName())
-                    .setValue(this.plugin.settings.collectionName)
-                    .onChange(async (value) => {
-                        this.plugin.settings.collectionName = value;
-                        await this.plugin.saveSettings();
-                    })
-            );
-
-        new Setting(connectionSection.contentEl)
-            .setName("Ollama model")
-            .setDesc("Model for AI synthesis. Leave empty for backend default.")
-            .addDropdown((dropdown) => {
-                dropdown.addOption("", "(Backend default)");
-                dropdown.setValue(this.plugin.settings.ollamaModel);
-                dropdown.onChange(async (value) => {
-                    this.plugin.settings.ollamaModel = value;
-                    await this.plugin.saveSettings();
-                });
-
-                this.plugin.chromaClient.getOllamaModels().then((result) => {
-                    for (const model of result.models) {
-                        dropdown.addOption(model.name, model.name);
-                    }
-                    dropdown.setValue(this.plugin.settings.ollamaModel);
-                }).catch(() => {});
-            });
-
-        // Sync timing header
-        connectionSection.contentEl.createEl("h4", { text: "Automatic Sync" });
-
-        new Setting(connectionSection.contentEl)
-            .setName("Enable periodic sync")
-            .setDesc("Automatically sync modified files at regular intervals")
-            .addToggle((toggle) =>
-                toggle
-                    .setValue(this.plugin.settings.enablePeriodicSync)
-                    .onChange(async (value) => {
-                        this.plugin.settings.enablePeriodicSync = value;
-                        await this.plugin.saveSettings();
-                    })
-            );
-
-        new Setting(connectionSection.contentEl)
-            .setName("Sync interval (minutes)")
-            .setDesc("How often to sync modified files")
-            .addSlider((slider) =>
-                slider
-                    .setLimits(1, 60, 1)
-                    .setValue(this.plugin.settings.syncIntervalMinutes)
-                    .setDynamicTooltip()
-                    .onChange(async (value) => {
-                        this.plugin.settings.syncIntervalMinutes = value;
-                        await this.plugin.saveSettings();
-                    })
-            );
-
-        // Batch settings header
-        connectionSection.contentEl.createEl("h4", { text: "Performance" });
-
-        new Setting(connectionSection.contentEl)
-            .setName("Batch size")
-            .setDesc("Files per batch (lower = gentler on system)")
-            .addSlider((slider) =>
-                slider
-                    .setLimits(5, 50, 5)
-                    .setValue(this.plugin.settings.batchSyncSize)
-                    .setDynamicTooltip()
-                    .onChange(async (value) => {
-                        this.plugin.settings.batchSyncSize = value;
-                        await this.plugin.saveSettings();
-                    })
-            );
-
-        new Setting(connectionSection.contentEl)
-            .setName("Batch delay (seconds)")
-            .setDesc("Pause between batches during full sync")
-            .addSlider((slider) =>
-                slider
-                    .setLimits(0, 10, 1)
-                    .setValue(Math.round(this.plugin.settings.batchSyncDelayMs / 1000))
-                    .setDynamicTooltip()
-                    .onChange(async (value) => {
-                        this.plugin.settings.batchSyncDelayMs = value * 1000;
                         await this.plugin.saveSettings();
                     })
             );
