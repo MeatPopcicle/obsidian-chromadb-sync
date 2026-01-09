@@ -219,9 +219,9 @@ export class ChromaDBClient {
         content:        string,
         chunkByHeaders: boolean = true,
         maxChunkSize:   number  = 2000,
-        folderTag?:     string
+        folderTags?:    string  // Pipe-delimited: "|tag1|tag2|"
     ): Promise<SyncResponse> {
-        this.log("Syncing markdown", { filePath, folderTag });
+        this.log("Syncing markdown", { filePath, folderTags });
 
         const response = await this.request("/sync/markdown", "POST", {
             collection:       this.collectionName,
@@ -229,7 +229,7 @@ export class ChromaDBClient {
             content:          content,
             chunk_by_headers: chunkByHeaders,
             max_chunk_size:   maxChunkSize,
-            folder_tag:       folderTag || "",
+            folder_tags:      folderTags || "",
         });
 
         if (response.status !== 200) {
@@ -252,9 +252,9 @@ export class ChromaDBClient {
         fileData:     ArrayBuffer,
         chunkSize:    number = 1000,
         chunkOverlap: number = 200,
-        folderTag?:   string
+        folderTags?:  string  // Pipe-delimited: "|tag1|tag2|"
     ): Promise<SyncResponse> {
-        this.log("Syncing PDF", { filePath, folderTag });
+        this.log("Syncing PDF", { filePath, folderTags });
 
         // Build form data
         const boundary = "----ObsidianSync" + Date.now();
@@ -284,11 +284,11 @@ export class ChromaDBClient {
         parts.push("");
         parts.push(String(chunkOverlap));
 
-        // Folder tag
+        // Folder tags (pipe-delimited)
         parts.push(`--${boundary}`);
-        parts.push(`Content-Disposition: form-data; name="folder_tag"`);
+        parts.push(`Content-Disposition: form-data; name="folder_tags"`);
         parts.push("");
-        parts.push(folderTag || "");
+        parts.push(folderTags || "");
 
         // Build the text portion
         const textPart = parts.join("\r\n") + "\r\n";

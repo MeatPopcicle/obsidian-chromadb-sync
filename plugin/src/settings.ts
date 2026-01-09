@@ -23,17 +23,23 @@ export interface ChromaDBSyncSettings {
     includeFolders:        string[];
     excludeFolders:        string[];
     excludePatterns:       string[];
+    includeFiles:          string[];      // Explicit file whitelist
+    excludeFiles:          string[];      // Explicit file blacklist
+    fileTags:              Record<string, string[]>;  // Additional tags per file
+    fileTagOverrides:      Record<string, string[]>;  // Replace auto-tags for file
     includeFrontmatter:    boolean;
     includeWikilinks:      boolean;
     includeTags:           boolean;
     batchSyncSize:         number;
     batchSyncDelayMs:      number;
+    pdfChunkSize:          number;
+    pdfChunkOverlap:       number;
 }
 
 export const DEFAULT_SETTINGS: ChromaDBSyncSettings = {
     syncEnabled:           false,  // OFF by default - must explicitly enable
     debugEnabled:          true,   // ON by default during development
-    chromaDbUrl:           "http://10.10.10.136:8002",
+    chromaDbUrl:           "http://localhost:8002",
     collectionName:        "",     // Empty = will use vault name
     ollamaModel:           "",     // Empty = use backend default
     enablePeriodicSync:    false,  // OFF by default
@@ -43,11 +49,17 @@ export const DEFAULT_SETTINGS: ChromaDBSyncSettings = {
     includeFolders:        [],     // Empty = sync entire vault
     excludeFolders:        [".obsidian", ".trash"],
     excludePatterns:       [],
+    includeFiles:          [],     // Explicit file whitelist
+    excludeFiles:          [],     // Explicit file blacklist
+    fileTags:              {},     // Additional tags per file path
+    fileTagOverrides:      {},     // Override auto-tags per file path
     includeFrontmatter:    true,
     includeWikilinks:      true,
     includeTags:           true,
     batchSyncSize:         20,
     batchSyncDelayMs:      2000,
+    pdfChunkSize:          1000,
+    pdfChunkOverlap:       200,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -154,6 +166,96 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                             .split(",")
                             .map((s) => s.trim())
                             .filter((s) => s.length > 0);
+                        await this.plugin.saveSettings();
+                    })
+            );
+
+        // ═════════════════════════════════════════════════════════════════════
+        // File-Level Filtering
+        // ═════════════════════════════════════════════════════════════════════
+
+        containerEl.createEl("h2", { text: "File-Level Filtering" });
+        containerEl.createEl("p", {
+            text: "Explicit file include/exclude lists take precedence over folder rules.",
+            cls:  "setting-item-description",
+        });
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Include Files
+        // ─────────────────────────────────────────────────────────────────────
+        new Setting(containerEl)
+            .setName("Include files")
+            .setDesc("Files to always include (one path per line). Takes precedence over exclude rules.")
+            .addTextArea((text) =>
+                text
+                    .setPlaceholder("path/to/important.md\nother/file.pdf")
+                    .setValue(this.plugin.settings.includeFiles?.join("\n") || "")
+                    .onChange(async (value) => {
+                        this.plugin.settings.includeFiles = value
+                            .split("\n")
+                            .map((s) => s.trim())
+                            .filter((s) => s.length > 0);
+                        await this.plugin.saveSettings();
+                    })
+            );
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Exclude Files
+        // ─────────────────────────────────────────────────────────────────────
+        new Setting(containerEl)
+            .setName("Exclude files")
+            .setDesc("Files to always exclude (one path per line).")
+            .addTextArea((text) =>
+                text
+                    .setPlaceholder("path/to/private.md\nsecrets/config.md")
+                    .setValue(this.plugin.settings.excludeFiles?.join("\n") || "")
+                    .onChange(async (value) => {
+                        this.plugin.settings.excludeFiles = value
+                            .split("\n")
+                            .map((s) => s.trim())
+                            .filter((s) => s.length > 0);
+                        await this.plugin.saveSettings();
+                    })
+            );
+
+        // ═════════════════════════════════════════════════════════════════════
+        // Custom Tags
+        // ═════════════════════════════════════════════════════════════════════
+
+        containerEl.createEl("h2", { text: "Custom Tags" });
+        containerEl.createEl("p", {
+            text: "Add custom tags to files beyond the auto-derived folder tag.",
+            cls:  "setting-item-description",
+        });
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Additional Tags
+        // ─────────────────────────────────────────────────────────────────────
+        new Setting(containerEl)
+            .setName("Additional tags")
+            .setDesc("Add extra tags to specific files. Format: path: tag1, tag2 (one per line)")
+            .addTextArea((text) =>
+                text
+                    .setPlaceholder("docs/important.md: priority, reference\nmanuals/bcm.pdf: bcm, hardware")
+                    .setValue(this.formatFileTags(this.plugin.settings.fileTags))
+                    .onChange(async (value) => {
+                        this.plugin.settings.fileTags = this.parseFileTags(value);
+                        await this.plugin.saveSettings();
+                    })
+            );
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Tag Overrides
+        // ─────────────────────────────────────────────────────────────────────
+        new Setting(containerEl)
+            .setName("Tag overrides")
+            .setDesc("Replace auto-derived tags entirely. Format: path: tag1, tag2 (one per line)")
+            .addTextArea((text) =>
+                text
+                    .setPlaceholder("special/doc.md: custom-only")
+                    .setValue(this.formatFileTags(this.plugin.settings.fileTagOverrides))
+                    .onChange(async (value) => {
+                        this.plugin.settings.fileTagOverrides = this.parseFileTags(value);
                         await this.plugin.saveSettings();
                     })
             );
@@ -305,6 +407,42 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                         const num = parseInt(value);
                         if (!isNaN(num) && num > 0) {
                             this.plugin.settings.maxChunkSize = num;
+                            await this.plugin.saveSettings();
+                        }
+                    })
+            );
+
+        // ─────────────────────────────────────────────────────────────────────
+        // PDF Chunking
+        // ─────────────────────────────────────────────────────────────────────
+
+        new Setting(containerEl)
+            .setName("PDF chunk size")
+            .setDesc("Characters per chunk for PDF files")
+            .addText((text) =>
+                text
+                    .setPlaceholder("1000")
+                    .setValue(String(this.plugin.settings.pdfChunkSize))
+                    .onChange(async (value) => {
+                        const num = parseInt(value);
+                        if (!isNaN(num) && num > 0) {
+                            this.plugin.settings.pdfChunkSize = num;
+                            await this.plugin.saveSettings();
+                        }
+                    })
+            );
+
+        new Setting(containerEl)
+            .setName("PDF chunk overlap")
+            .setDesc("Character overlap between PDF chunks (helps maintain context)")
+            .addText((text) =>
+                text
+                    .setPlaceholder("200")
+                    .setValue(String(this.plugin.settings.pdfChunkOverlap))
+                    .onChange(async (value) => {
+                        const num = parseInt(value);
+                        if (!isNaN(num) && num >= 0) {
+                            this.plugin.settings.pdfChunkOverlap = num;
                             await this.plugin.saveSettings();
                         }
                     })
@@ -507,5 +645,53 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                     new Notice("Debug log cleared");
                 })
             );
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // File Tags Helpers
+    // ─────────────────────────────────────────────────────────────────────────
+
+    /**
+     * Format file tags map as text for display.
+     * Format: "path: tag1, tag2" (one per line)
+     */
+    private formatFileTags(tags: Record<string, string[]> | undefined): string {
+        if (!tags) return "";
+        return Object.entries(tags)
+            .map(([path, tagList]) => `${path}: ${tagList.join(", ")}`)
+            .join("\n");
+    }
+
+    /**
+     * Parse file tags text into map.
+     * Format: "path: tag1, tag2" (one per line)
+     */
+    private parseFileTags(text: string): Record<string, string[]> {
+        const result: Record<string, string[]> = {};
+        const lines = text.split("\n");
+
+        for (const line of lines) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+
+            const colonIndex = trimmed.indexOf(":");
+            if (colonIndex === -1) continue;
+
+            const path = trimmed.substring(0, colonIndex).trim();
+            const tagsStr = trimmed.substring(colonIndex + 1).trim();
+
+            if (!path) continue;
+
+            const tags = tagsStr
+                .split(",")
+                .map((t) => t.trim())
+                .filter((t) => t.length > 0);
+
+            if (tags.length > 0) {
+                result[path] = tags;
+            }
+        }
+
+        return result;
     }
 }

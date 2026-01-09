@@ -46,6 +46,21 @@ services:
               count: 1
               capabilities: [gpu]
 
+  # ─────────────────────────────────────────────────────────────────────────
+  # MCP Server - SSE Transport for Claude Code
+  # ─────────────────────────────────────────────────────────────────────────
+  obsidian-mcp:
+    build: ./mcp-server
+    container_name: obsidian-mcp-server
+    ports:
+      - "8004:8003"
+    environment:
+      - OBSIDIAN_SYNC_URL=http://obsidian-sync:8002
+      - LOG_LEVEL=INFO
+    depends_on:
+      - obsidian-sync
+    restart: always
+
 volumes:
   chromadb-obsidian-data:
   sync-cache:

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "obsidian-chromadb": {
+      "type": "sse",
+      "url": "http://10.10.10.136:8004/sse"
+    }
+  }
+}

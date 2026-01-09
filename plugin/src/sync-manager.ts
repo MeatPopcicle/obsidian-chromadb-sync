@@ -44,11 +44,11 @@ function stripFolderPrefix(folderName: string): string {
 }
 
 /**
- * Extract folder tag from a file path.
+ * Extract auto-derived folder tag from a file path.
  * Uses the immediate parent folder with prefix stripped.
  * Normalized to lowercase for case-insensitive matching.
  */
-function getFolderTag(filePath: string): string {
+function getAutoFolderTag(filePath: string): string {
     const parts = filePath.split("/");
 
     // If file is at root level, no folder tag
@@ -59,6 +59,19 @@ function getFolderTag(filePath: string): string {
     // Get immediate parent folder, strip prefix, normalize to lowercase
     const parentFolder = parts[parts.length - 2];
     return stripFolderPrefix(parentFolder).toLowerCase();
+}
+
+/**
+ * Format tags array as pipe-delimited string for storage.
+ * Format: "|tag1|tag2|tag3|" - pipes on both ends enable exact matching via $contains
+ */
+function formatFolderTags(tags: string[]): string {
+    if (tags.length === 0) {
+        return "";
+    }
+    // Normalize, dedupe, and format with pipe delimiters
+    const normalized = [...new Set(tags.map(t => t.toLowerCase().trim()).filter(t => t))];
+    return "|" + normalized.join("|") + "|";
 }
 
 function isMarkdownFile(path: string): boolean {
@@ -175,6 +188,20 @@ export class SyncManager {
 
     private shouldExclude(path: string): boolean {
         // ─────────────────────────────────────────────────────────────────────
+        // Explicit file include check (highest priority whitelist)
+        // ─────────────────────────────────────────────────────────────────────
+        if (this.settings.includeFiles?.includes(path)) {
+            return false;  // Explicitly included files are never excluded
+        }
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Explicit file exclude check (highest priority blacklist)
+        // ─────────────────────────────────────────────────────────────────────
+        if (this.settings.excludeFiles?.includes(path)) {
+            return true;
+        }
+
+        // ─────────────────────────────────────────────────────────────────────
         // Include folders check (whitelist)
         // ─────────────────────────────────────────────────────────────────────
         if (this.settings.includeFolders.length > 0) {
@@ -211,6 +238,33 @@ export class SyncManager {
         return false;
     }
 
+    /**
+     * Get folder tags for a file, combining auto-derived and custom tags.
+     * Returns pipe-delimited string for storage: "|tag1|tag2|"
+     */
+    getFolderTags(filePath: string): string {
+        // Check for tag override first
+        const overrides = this.settings.fileTagOverrides?.[filePath];
+        if (overrides && overrides.length > 0) {
+            return formatFolderTags(overrides);
+        }
+
+        // Start with auto-derived tag
+        const tags: string[] = [];
+        const autoTag = getAutoFolderTag(filePath);
+        if (autoTag) {
+            tags.push(autoTag);
+        }
+
+        // Add custom tags
+        const customTags = this.settings.fileTags?.[filePath];
+        if (customTags) {
+            tags.push(...customTags);
+        }
+
+        return formatFolderTags(tags);
+    }
+
     private matchesPattern(path: string, pattern: string): boolean {
         const regexPattern = pattern
             .replace(/\*\*/g, "<<<DOUBLESTAR>>>")
@@ -240,34 +294,34 @@ export class SyncManager {
     }
 
     private async syncMarkdownFile(file: TFile): Promise<{ chunks: number; skipped: boolean }> {
-        const content   = await this.app.vault.read(file);
-        const folderTag = getFolderTag(file.path);
+        const content    = await this.app.vault.read(file);
+        const folderTags = this.getFolderTags(file.path);
 
         const result = await this.chromaClient.syncMarkdown(
             file.path,
             content,
             this.settings.chunkByHeaders,
             this.settings.maxChunkSize,
-            folderTag
+            folderTags
         );
 
-        this.log("Markdown synced", { path: file.path, chunks: result.chunks, skipped: result.skipped, folderTag });
+        this.log("Markdown synced", { path: file.path, chunks: result.chunks, skipped: result.skipped, folderTags });
         return { chunks: result.chunks, skipped: result.skipped };
     }
 
     private async syncPdfFile(file: TFile): Promise<{ chunks: number; skipped: boolean }> {
-        const data      = await this.app.vault.readBinary(file);
-        const folderTag = getFolderTag(file.path);
+        const data       = await this.app.vault.readBinary(file);
+        const folderTags = this.getFolderTags(file.path);
 
         const result = await this.chromaClient.syncPdf(
             file.path,
             data,
-            1000,  // chunk_size
-            200,   // chunk_overlap
-            folderTag
+            this.settings.pdfChunkSize,
+            this.settings.pdfChunkOverlap,
+            folderTags
         );
 
-        this.log("PDF synced", { path: file.path, chunks: result.chunks, skipped: result.skipped, folderTag });
+        this.log("PDF synced", { path: file.path, chunks: result.chunks, skipped: result.skipped, folderTags });
         return { chunks: result.chunks, skipped: result.skipped };
     }
 

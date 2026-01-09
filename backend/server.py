@@ -24,10 +24,15 @@ from ingestion import extract_pdf_pages, chunk_pdf_with_pages
 # Configuration
 # ───────────────────────────────────────────────────────────────────────────────
 
-CHROMADB_URL = os.getenv("CHROMADB_URL", "http://localhost:8000")
-OLLAMA_URL   = os.getenv("OLLAMA_URL", "http://localhost:11434")
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2:latest")
-LOG_LEVEL    = os.getenv("LOG_LEVEL", "INFO")
+CHROMADB_URL    = os.getenv("CHROMADB_URL", "http://localhost:8000")
+OLLAMA_URL      = os.getenv("OLLAMA_URL", "http://localhost:11434")
+OLLAMA_MODEL    = os.getenv("OLLAMA_MODEL", "llama3.2:latest")
+LOG_LEVEL       = os.getenv("LOG_LEVEL", "INFO")
+
+# Schema versioning for future migrations
+SCHEMA_VERSION  = "1.0"
+EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "all-MiniLM-L6-v2")
+HNSW_SPACE      = os.getenv("HNSW_SPACE", "cosine")
 
 logging.basicConfig(level=LOG_LEVEL)
 logger = logging.getLogger(__name__)
@@ -51,8 +56,8 @@ async def lifespan(app: FastAPI):
         port=int(CHROMADB_URL.split(":")[-1])
     )
 
-    logger.info("Loading embedding model...")
-    embedding_model = SentenceTransformer('all-MiniLM-L6-v2')
+    logger.info(f"Loading embedding model: {EMBEDDING_MODEL}")
+    embedding_model = SentenceTransformer(EMBEDDING_MODEL)
     logger.info("Startup complete")
 
     yield
@@ -86,7 +91,8 @@ class SyncMarkdownRequest(BaseModel):
     content:          str
     chunk_by_headers: bool = True
     max_chunk_size:   int  = 2000
-    folder_tag:       str  = ""
+    folder_tag:       str  = ""     # Legacy single tag (deprecated)
+    folder_tags:      str  = ""     # Pipe-delimited: "|tag1|tag2|"
 
 
 class SyncFileResponse(BaseModel):
@@ -229,12 +235,21 @@ async def get_folder_tags(request: FolderTagsRequest):
         if not all_docs["metadatas"]:
             return {"tags": []}
 
-        # Extract unique folder tags
+        # Extract unique folder tags from both folder_tags and legacy folder_tag
         tags = set()
         for meta in all_docs["metadatas"]:
-            tag = meta.get("folder_tag", "")
-            if tag:
-                tags.add(tag)
+            # New format: pipe-delimited "|tag1|tag2|"
+            folder_tags = meta.get("folder_tags", "")
+            if folder_tags:
+                # Extract individual tags from pipe-delimited format
+                for tag in folder_tags.split("|"):
+                    tag = tag.strip()
+                    if tag:
+                        tags.add(tag)
+            # Legacy format: single tag string
+            folder_tag = meta.get("folder_tag", "")
+            if folder_tag:
+                tags.add(folder_tag)
 
         return {"tags": sorted(list(tags))}
     except Exception as e:
@@ -248,7 +263,11 @@ async def create_collection(name: str):
     try:
         collection = chroma_client.get_or_create_collection(
             name=name,
-            metadata={"hnsw:space": "cosine"}
+            metadata={
+                "hnsw:space":       HNSW_SPACE,
+                "schema_version":   SCHEMA_VERSION,
+                "embedding_model":  EMBEDDING_MODEL,
+            }
         )
         return {"name": collection.name, "created": True}
     except Exception as e:
@@ -311,7 +330,11 @@ async def sync_markdown(request: SyncMarkdownRequest):
         # ─────────────────────────────────────────────────────────────────
         collection = chroma_client.get_or_create_collection(
             name=request.collection,
-            metadata={"hnsw:space": "cosine"}
+            metadata={
+                "hnsw:space":       HNSW_SPACE,
+                "schema_version":   SCHEMA_VERSION,
+                "embedding_model":  EMBEDDING_MODEL,
+            }
         )
 
         # ─────────────────────────────────────────────────────────────────
@@ -372,18 +395,23 @@ async def sync_markdown(request: SyncMarkdownRequest):
                 parts = chunk.header_path.split(" > ")
                 heading = parts[-1] if parts else ""
 
+            # Use folder_tags if provided, otherwise fall back to folder_tag for backward compat
+            tags_value = request.folder_tags if request.folder_tags else request.folder_tag
+
             meta = {
-                "source":         request.file_path,
-                "filename":       request.file_path.split("/")[-1],
-                "chunk_index":    i,
-                "total_chunks":   len(parsed.chunks),
-                "header_path":    chunk.header_path,
-                "heading":        heading,  # For direct navigation
-                "folder_tag":     request.folder_tag,
-                "outgoing_links": ",".join(parsed.wikilinks),
-                "tags":           ",".join(parsed.tags),
-                "file_type":      "markdown",
-                "content_hash":   content_hash,
+                "source":          request.file_path,
+                "filename":        request.file_path.split("/")[-1],
+                "chunk_index":     i,
+                "total_chunks":    len(parsed.chunks),
+                "header_path":     chunk.header_path,
+                "heading":         heading,  # For direct navigation
+                "folder_tags":     tags_value,  # Pipe-delimited: "|tag1|tag2|"
+                "outgoing_links":  ",".join(parsed.wikilinks),
+                "tags":            ",".join(parsed.tags),
+                "file_type":       "markdown",
+                "content_hash":    content_hash,
+                "embedding_model": EMBEDDING_MODEL,
+                "schema_version":  SCHEMA_VERSION,
             }
             # Add frontmatter fields
             for key, value in parsed.frontmatter.items():
@@ -423,7 +451,8 @@ async def sync_pdf(
     file:           UploadFile = File(...),
     chunk_size:     int = Form(1000),
     chunk_overlap:  int = Form(200),
-    folder_tag:     str = Form(""),
+    folder_tag:     str = Form(""),    # Legacy single tag (deprecated)
+    folder_tags:    str = Form(""),    # Pipe-delimited: "|tag1|tag2|"
 ):
     """Sync a PDF file to ChromaDB."""
     logger.info(f"Syncing PDF: {file_path} to {collection}")
@@ -440,7 +469,11 @@ async def sync_pdf(
         # ─────────────────────────────────────────────────────────────────
         coll = chroma_client.get_or_create_collection(
             name=collection,
-            metadata={"hnsw:space": "cosine"}
+            metadata={
+                "hnsw:space":       HNSW_SPACE,
+                "schema_version":   SCHEMA_VERSION,
+                "embedding_model":  EMBEDDING_MODEL,
+            }
         )
 
         # ─────────────────────────────────────────────────────────────────
@@ -501,17 +534,22 @@ async def sync_pdf(
         ids = [f"{file_path}_chunk_{i}" for i in range(len(pdf_chunks))]
         metadatas = []
 
+        # Use folder_tags if provided, otherwise fall back to folder_tag for backward compat
+        tags_value = folder_tags if folder_tags else folder_tag
+
         for i, chunk in enumerate(pdf_chunks):
             metadatas.append({
-                "source":       file_path,
-                "filename":     file_path.split("/")[-1],
-                "chunk_index":  i,
-                "total_chunks": len(pdf_chunks),
-                "page_start":   chunk.page_start,
-                "page_end":     chunk.page_end,
-                "folder_tag":   folder_tag,
-                "file_type":    "pdf",
-                "content_hash": content_hash,
+                "source":          file_path,
+                "filename":        file_path.split("/")[-1],
+                "chunk_index":     i,
+                "total_chunks":    len(pdf_chunks),
+                "page_start":      chunk.page_start,
+                "page_end":        chunk.page_end,
+                "folder_tags":     tags_value,  # Pipe-delimited: "|tag1|tag2|"
+                "file_type":       "pdf",
+                "content_hash":    content_hash,
+                "embedding_model": EMBEDDING_MODEL,
+                "schema_version":  SCHEMA_VERSION,
             })
 
         coll.add(
@@ -551,9 +589,17 @@ async def query_collection(request: QueryRequest):
         query_embedding = embedding_model.encode([request.query]).tolist()
 
         # Build where clause if folder_tag filter provided
+        # Supports both new folder_tags (pipe-delimited) and legacy folder_tag
         where_clause = None
         if request.folder_tag:
-            where_clause = {"folder_tag": request.folder_tag}
+            tag = request.folder_tag.lower()
+            # Match "|tag|" in pipe-delimited string OR exact match on legacy field
+            where_clause = {
+                "$or": [
+                    {"folder_tags": {"$contains": f"|{tag}|"}},
+                    {"folder_tag": tag},
+                ]
+            }
 
         results = collection.query(
             query_embeddings=query_embedding,
@@ -614,9 +660,17 @@ async def query_synthesize(request: SynthesizeRequest):
         query_embedding = embedding_model.encode([request.query]).tolist()
 
         # Build where clause if folder_tag filter provided
+        # Supports both new folder_tags (pipe-delimited) and legacy folder_tag
         where_clause = None
         if request.folder_tag:
-            where_clause = {"folder_tag": request.folder_tag}
+            tag = request.folder_tag.lower()
+            # Match "|tag|" in pipe-delimited string OR exact match on legacy field
+            where_clause = {
+                "$or": [
+                    {"folder_tags": {"$contains": f"|{tag}|"}},
+                    {"folder_tag": tag},
+                ]
+            }
 
         results = collection.query(
             query_embeddings=query_embedding,
