@@ -239,24 +239,38 @@ export class SyncManager {
     }
 
     /**
-     * Get folder tags for a file, combining auto-derived and custom tags.
+     * Get folder tags for a file, combining auto-derived, folder-level, and file-level tags.
      * Returns pipe-delimited string for storage: "|tag1|tag2|"
      */
     getFolderTags(filePath: string): string {
-        // Check for tag override first
+        // Check for tag override first (highest priority - replaces all auto tags)
         const overrides = this.settings.fileTagOverrides?.[filePath];
         if (overrides && overrides.length > 0) {
             return formatFolderTags(overrides);
         }
 
-        // Start with auto-derived tag
+        // Start with auto-derived tag from immediate parent folder
         const tags: string[] = [];
         const autoTag = getAutoFolderTag(filePath);
         if (autoTag) {
             tags.push(autoTag);
         }
 
-        // Add custom tags
+        // Add tags from ancestor folders (settings.folderTags)
+        // Check each ancestor folder from most specific to root
+        if (this.settings.folderTags) {
+            const parts = filePath.split("/");
+            // Build ancestor paths: "a/b/c/file.md" -> ["a/b/c", "a/b", "a"]
+            for (let i = parts.length - 2; i >= 0; i--) {
+                const folderPath = parts.slice(0, i + 1).join("/");
+                const folderTagList = this.settings.folderTags[folderPath];
+                if (folderTagList && folderTagList.length > 0) {
+                    tags.push(...folderTagList);
+                }
+            }
+        }
+
+        // Add custom file-specific tags
         const customTags = this.settings.fileTags?.[filePath];
         if (customTags) {
             tags.push(...customTags);

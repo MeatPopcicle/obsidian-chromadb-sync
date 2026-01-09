@@ -25,6 +25,7 @@ export interface ChromaDBSyncSettings {
     excludePatterns:       string[];
     includeFiles:          string[];
     excludeFiles:          string[];
+    folderTags:            Record<string, string[]>;  // Tags applied to all files in folder
     fileTags:              Record<string, string[]>;
     fileTagOverrides:      Record<string, string[]>;
     includeFrontmatter:    boolean;
@@ -51,6 +52,7 @@ export const DEFAULT_SETTINGS: ChromaDBSyncSettings = {
     excludePatterns:       [],
     includeFiles:          [],
     excludeFiles:          [],
+    folderTags:            {},
     fileTags:              {},
     fileTagOverrides:      {},
     includeFrontmatter:    true,

@@ -186,6 +186,108 @@ class TagEditorModal extends Modal {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Folder Tag Editor Modal
+// ─────────────────────────────────────────────────────────────────────────────
+
+class FolderTagEditorModal extends Modal {
+    private folderPath:   string;
+    private settings:     ChromaDBSyncSettings;
+    private onSave:       (folderTags: Record<string, string[]>) => Promise<void>;
+    private currentTags:  string[];
+
+    constructor(
+        app:        App,
+        folderPath: string,
+        settings:   ChromaDBSyncSettings,
+        onSave:     (folderTags: Record<string, string[]>) => Promise<void>
+    ) {
+        super(app);
+        this.folderPath   = folderPath;
+        this.settings     = settings;
+        this.onSave       = onSave;
+        this.currentTags  = [...(settings.folderTags?.[folderPath] || [])];
+    }
+
+    onOpen() {
+        const { contentEl } = this;
+        contentEl.empty();
+        contentEl.addClass("chromadb-tag-modal");
+
+        contentEl.createEl("h2", { text: "Manage Folder Tags" });
+        contentEl.createEl("p", {
+            text: this.folderPath,
+            cls:  "chromadb-tag-modal-path",
+        });
+        contentEl.createEl("p", {
+            text: "Tags added here will be applied to all files in this folder (and subfolders).",
+            cls:  "setting-item-description",
+        });
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Tag input
+        // ─────────────────────────────────────────────────────────────────────
+        const tagInputSetting = new Setting(contentEl)
+            .setName("Tags")
+            .setDesc("Enter tags separated by commas");
+
+        const tagInput = tagInputSetting.controlEl.createEl("input", {
+            type:  "text",
+            value: this.currentTags.join(", "),
+            cls:   "chromadb-tag-input",
+        });
+        tagInput.style.width = "100%";
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Buttons
+        // ─────────────────────────────────────────────────────────────────────
+        const buttonRow = contentEl.createEl("div", { cls: "chromadb-tag-modal-buttons" });
+
+        const saveBtn   = buttonRow.createEl("button", { text: "Save", cls: "mod-cta" });
+        const clearBtn  = buttonRow.createEl("button", { text: "Clear Tags" });
+        const cancelBtn = buttonRow.createEl("button", { text: "Cancel" });
+
+        saveBtn.addEventListener("click", async () => {
+            const tags = tagInput.value
+                .split(",")
+                .map((t) => t.trim().toLowerCase())
+                .filter((t) => t.length > 0);
+
+            await this.saveTags(tags);
+            this.close();
+        });
+
+        clearBtn.addEventListener("click", async () => {
+            await this.saveTags([]);
+            this.close();
+        });
+
+        cancelBtn.addEventListener("click", () => {
+            this.close();
+        });
+
+        // Focus input
+        tagInput.focus();
+    }
+
+    private async saveTags(tags: string[]): Promise<void> {
+        const folderTags = { ...this.settings.folderTags };
+
+        if (tags.length > 0) {
+            folderTags[this.folderPath] = tags;
+        } else {
+            delete folderTags[this.folderPath];
+        }
+
+        await this.onSave(folderTags);
+    }
+
+    onClose() {
+        const { contentEl } = this;
+        contentEl.empty();
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Main Plugin
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -474,6 +576,28 @@ export default class ChromaDBSyncPlugin extends Plugin {
                         });
                     }
 
+                    // ─────────────────────────────────────────────────────────
+                    // "Manage tags" - for any folder
+                    // ─────────────────────────────────────────────────────────
+                    const hasFolderTags = (this.settings.folderTags?.[folderPath]?.length || 0) > 0;
+
+                    menu.addItem((item) => {
+                        item.setTitle(hasFolderTags ? "Edit ChromaDB tags..." : "Add ChromaDB tags...")
+                            .setIcon("tag")
+                            .onClick(() => {
+                                new FolderTagEditorModal(
+                                    this.app,
+                                    folderPath,
+                                    this.settings,
+                                    async (folderTags) => {
+                                        this.settings.folderTags = folderTags;
+                                        await this.saveSettings();
+                                        new Notice("Folder tags updated");
+                                    }
+                                ).open();
+                            });
+                    });
+
                     if (hasItems) menu.addSeparator();
                 } else if (file instanceof TFile) {
                     // Only show options for supported file types
@@ -490,10 +614,8 @@ export default class ChromaDBSyncPlugin extends Plugin {
                         filePath.includes(p) || fileName === p
                     );
 
-                    // Check if we'll add any items
-                    const hasFileItems = isExcludedByPattern || (fileInSyncScope && !isExcludedByPattern);
-
-                    if (hasFileItems) menu.addSeparator();
+                    // Always show ChromaDB section for supported files
+                    menu.addSeparator();
 
                     // ─────────────────────────────────────────────────────────
                     // "Remove from exclusions" - only if excluded by pattern
@@ -551,7 +673,7 @@ export default class ChromaDBSyncPlugin extends Plugin {
                             });
                     });
 
-                    if (hasFileItems) menu.addSeparator();
+                    menu.addSeparator();
                 }
             })
         );
