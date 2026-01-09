@@ -1,8 +1,8 @@
 // ════════════════════════════════════════════════════════════════════════════
-// Folder Path Autocomplete
+// Path Autocomplete Components
 // ════════════════════════════════════════════════════════════════════════════
 
-import { AbstractInputSuggest, App, TFolder } from "obsidian";
+import { AbstractInputSuggest, App, TFolder, TFile } from "obsidian";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Folder Suggest (Autocomplete)
@@ -481,6 +481,350 @@ export class FolderListSetting {
 
             .setting-item:has(.setting-item-control-full) .setting-item-info {
                 width: 100%;
+            }
+        `;
+        document.head.appendChild(style);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// File Suggest (Autocomplete)
+// ─────────────────────────────────────────────────────────────────────────────
+
+export class FileSuggest extends AbstractInputSuggest<TFile> {
+    private onSelectCallback: ((file: TFile, evt: MouseEvent | KeyboardEvent) => void) | null = null;
+    private extensions: string[];
+
+    constructor(app: App, inputEl: HTMLInputElement, extensions: string[] = ["md", "pdf"]) {
+        super(app, inputEl);
+        this.limit = 100;
+        this.extensions = extensions;
+    }
+
+    getSuggestions(query: string): TFile[] {
+        const allFiles = this.getAllFiles();
+        const lowerQuery = query.toLowerCase();
+
+        if (!query) {
+            return allFiles.slice(0, this.limit);
+        }
+
+        return allFiles
+            .filter((file) => file.path.toLowerCase().includes(lowerQuery))
+            .slice(0, this.limit);
+    }
+
+    renderSuggestion(file: TFile, el: HTMLElement): void {
+        el.addClass("file-suggest-item");
+
+        const parts = file.path.split("/");
+        const name = parts.pop() || "";
+        const parentPath = parts.join("/");
+
+        if (parentPath) {
+            el.createEl("span", {
+                cls:  "file-suggest-parent",
+                text: parentPath + "/"
+            });
+        }
+        el.createEl("span", {
+            cls:  "file-suggest-name",
+            text: name
+        });
+    }
+
+    selectSuggestion(file: TFile, evt: MouseEvent | KeyboardEvent): void {
+        this.setValue(file.path);
+        if (this.onSelectCallback) {
+            this.onSelectCallback(file, evt);
+        }
+        this.close();
+    }
+
+    onSelect(callback: (file: TFile, evt: MouseEvent | KeyboardEvent) => void): this {
+        this.onSelectCallback = callback;
+        return this;
+    }
+
+    private getAllFiles(): TFile[] {
+        return this.app.vault.getFiles()
+            .filter((file) => {
+                const ext = file.extension.toLowerCase();
+                return this.extensions.includes(ext);
+            })
+            .sort((a, b) => a.path.localeCompare(b.path));
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// File List Setting Component
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface FileListOptions {
+    app:           App;
+    containerEl:   HTMLElement;
+    files:         string[];
+    placeholder?:  string;
+    extensions?:   string[];
+    onChange:      (files: string[]) => void;
+}
+
+export class FileListSetting {
+    private app:         App;
+    private containerEl: HTMLElement;
+    private files:       string[];
+    private placeholder: string;
+    private extensions:  string[];
+    private onChange:    (files: string[]) => void;
+    private listEl:      HTMLElement;
+    private inputEl:     HTMLInputElement;
+
+    constructor(options: FileListOptions) {
+        this.app         = options.app;
+        this.containerEl = options.containerEl;
+        this.files       = [...options.files];
+        this.placeholder = options.placeholder || "Type file path...";
+        this.extensions  = options.extensions || ["md", "pdf"];
+        this.onChange    = options.onChange;
+
+        this.render();
+    }
+
+    private render(): void {
+        this.containerEl.empty();
+        this.containerEl.addClass("file-list-setting");
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Current files list
+        // ─────────────────────────────────────────────────────────────────────
+        this.listEl = this.containerEl.createEl("div", { cls: "folder-list" });
+        this.renderFileList();
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Add file row
+        // ─────────────────────────────────────────────────────────────────────
+        const addRow = this.containerEl.createEl("div", { cls: "folder-add-row" });
+
+        this.inputEl = addRow.createEl("input", {
+            type:        "text",
+            placeholder: this.placeholder,
+            cls:         "folder-input",
+        });
+
+        const addBtn = addRow.createEl("button", {
+            cls:  "folder-add-btn",
+            text: "+",
+        });
+        addBtn.setAttribute("aria-label", "Add file");
+
+        // Attach autocomplete
+        const suggest = new FileSuggest(this.app, this.inputEl, this.extensions);
+        suggest.onSelect((file) => {
+            this.addFile(file.path);
+        });
+
+        // Handle enter key
+        this.inputEl.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") {
+                e.preventDefault();
+                const value = this.inputEl.value.trim();
+                if (value) {
+                    this.addFile(value);
+                }
+            }
+        });
+
+        // Handle add button click
+        addBtn.addEventListener("click", () => {
+            const value = this.inputEl.value.trim();
+            if (value) {
+                this.addFile(value);
+            }
+        });
+
+        // Add file-specific styles
+        this.addStyles();
+    }
+
+    private renderFileList(): void {
+        this.listEl.empty();
+
+        if (this.files.length === 0) {
+            this.listEl.createEl("div", {
+                cls:  "folder-list-empty",
+                text: "(none)",
+            });
+            return;
+        }
+
+        for (let i = 0; i < this.files.length; i++) {
+            const file = this.files[i];
+            const itemEl = this.listEl.createEl("div", { cls: "folder-list-item" });
+
+            // Show truncated path for long files
+            const displayPath = this.truncatePath(file);
+            const pathEl = itemEl.createEl("span", {
+                cls:   "folder-list-path",
+                text:  displayPath,
+                title: file,  // Full path on hover
+            });
+
+            // Click to edit
+            pathEl.addEventListener("click", () => {
+                this.startEditing(itemEl, i, file);
+            });
+
+            const removeBtn = itemEl.createEl("button", {
+                cls:  "folder-remove-btn",
+                text: "×",
+            });
+            removeBtn.setAttribute("aria-label", "Remove file");
+
+            removeBtn.addEventListener("click", (e) => {
+                e.stopPropagation();
+                this.removeFile(file);
+            });
+        }
+    }
+
+    private truncatePath(path: string, maxLen: number = 50): string {
+        if (path.length <= maxLen) return path;
+
+        const parts = path.split("/");
+        const filename = parts.pop() || "";
+
+        if (filename.length >= maxLen - 3) {
+            return "..." + filename.slice(-(maxLen - 3));
+        }
+
+        let parentPath = parts.join("/");
+        const available = maxLen - filename.length - 4; // 4 for ".../""
+
+        if (available > 0 && parentPath.length > available) {
+            parentPath = "..." + parentPath.slice(-available);
+        }
+
+        return parentPath + "/" + filename;
+    }
+
+    private startEditing(itemEl: HTMLElement, index: number, currentValue: string): void {
+        itemEl.empty();
+        itemEl.addClass("folder-list-item-editing");
+
+        const editInput = itemEl.createEl("input", {
+            type:  "text",
+            value: currentValue,
+            cls:   "folder-edit-input",
+        });
+
+        const saveBtn = itemEl.createEl("button", {
+            cls:  "folder-save-btn",
+            text: "✓",
+        });
+        saveBtn.setAttribute("aria-label", "Save");
+
+        const cancelBtn = itemEl.createEl("button", {
+            cls:  "folder-cancel-btn",
+            text: "×",
+        });
+        cancelBtn.setAttribute("aria-label", "Cancel");
+
+        // Attach autocomplete
+        const suggest = new FileSuggest(this.app, editInput, this.extensions);
+        suggest.onSelect((file) => {
+            this.finishEditing(index, file.path);
+        });
+
+        editInput.focus();
+        editInput.select();
+
+        editInput.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") {
+                e.preventDefault();
+                const value = editInput.value.trim();
+                if (value) {
+                    this.finishEditing(index, value);
+                }
+            } else if (e.key === "Escape") {
+                e.preventDefault();
+                this.renderFileList();
+            }
+        });
+
+        saveBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const value = editInput.value.trim();
+            if (value) {
+                this.finishEditing(index, value);
+            }
+        });
+
+        cancelBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            this.renderFileList();
+        });
+    }
+
+    private finishEditing(index: number, newPath: string): void {
+        newPath = newPath.trim();
+
+        if (!newPath) {
+            this.renderFileList();
+            return;
+        }
+
+        const isDuplicate = this.files.some((f, i) => i !== index && f === newPath);
+        if (isDuplicate) {
+            this.renderFileList();
+            return;
+        }
+
+        this.files[index] = newPath;
+        this.renderFileList();
+        this.onChange(this.files);
+    }
+
+    private addFile(path: string): void {
+        path = path.trim();
+
+        if (!path) return;
+
+        if (this.files.includes(path)) {
+            this.inputEl.value = "";
+            return;
+        }
+
+        this.files.push(path);
+        this.inputEl.value = "";
+        this.renderFileList();
+        this.onChange(this.files);
+    }
+
+    private removeFile(path: string): void {
+        this.files = this.files.filter((f) => f !== path);
+        this.renderFileList();
+        this.onChange(this.files);
+    }
+
+    private addStyles(): void {
+        if (document.getElementById("file-list-setting-styles")) {
+            return;
+        }
+
+        const style = document.createElement("style");
+        style.id = "file-list-setting-styles";
+        style.textContent = `
+            .file-suggest-item {
+                padding: 6px 10px;
+            }
+
+            .file-suggest-parent {
+                color: var(--text-muted);
+                font-size: 12px;
+            }
+
+            .file-suggest-name {
+                font-weight: 500;
             }
         `;
         document.head.appendChild(style);

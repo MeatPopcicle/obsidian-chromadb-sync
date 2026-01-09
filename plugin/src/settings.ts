@@ -4,7 +4,7 @@
 
 import { App, Notice, PluginSettingTab, Setting } from "obsidian";
 import type ChromaDBSyncPlugin from "./main";
-import { FolderListSetting } from "./folder-suggest";
+import { FolderListSetting, FileListSetting } from "./folder-suggest";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Settings Interface
@@ -23,10 +23,10 @@ export interface ChromaDBSyncSettings {
     includeFolders:        string[];
     excludeFolders:        string[];
     excludePatterns:       string[];
-    includeFiles:          string[];      // Explicit file whitelist
-    excludeFiles:          string[];      // Explicit file blacklist
-    fileTags:              Record<string, string[]>;  // Additional tags per file
-    fileTagOverrides:      Record<string, string[]>;  // Replace auto-tags for file
+    includeFiles:          string[];
+    excludeFiles:          string[];
+    fileTags:              Record<string, string[]>;
+    fileTagOverrides:      Record<string, string[]>;
     includeFrontmatter:    boolean;
     includeWikilinks:      boolean;
     includeTags:           boolean;
@@ -37,22 +37,22 @@ export interface ChromaDBSyncSettings {
 }
 
 export const DEFAULT_SETTINGS: ChromaDBSyncSettings = {
-    syncEnabled:           false,  // OFF by default - must explicitly enable
-    debugEnabled:          true,   // ON by default during development
+    syncEnabled:           false,
+    debugEnabled:          true,
     chromaDbUrl:           "http://localhost:8002",
-    collectionName:        "",     // Empty = will use vault name
-    ollamaModel:           "",     // Empty = use backend default
-    enablePeriodicSync:    false,  // OFF by default
+    collectionName:        "",
+    ollamaModel:           "",
+    enablePeriodicSync:    false,
     syncIntervalMinutes:   15,
     chunkByHeaders:        true,
     maxChunkSize:          2000,
-    includeFolders:        [],     // Empty = sync entire vault
+    includeFolders:        [],
     excludeFolders:        [".obsidian", ".trash"],
     excludePatterns:       [],
-    includeFiles:          [],     // Explicit file whitelist
-    excludeFiles:          [],     // Explicit file blacklist
-    fileTags:              {},     // Additional tags per file path
-    fileTagOverrides:      {},     // Override auto-tags per file path
+    includeFiles:          [],
+    excludeFiles:          [],
+    fileTags:              {},
+    fileTagOverrides:      {},
     includeFrontmatter:    true,
     includeWikilinks:      true,
     includeTags:           true,
@@ -63,11 +63,67 @@ export const DEFAULT_SETTINGS: ChromaDBSyncSettings = {
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Collapsible Section Helper
+// ─────────────────────────────────────────────────────────────────────────────
+
+interface CollapsibleSection {
+    headerEl:  HTMLElement;
+    contentEl: HTMLElement;
+    toggle:    (collapsed?: boolean) => void;
+    isCollapsed: () => boolean;
+}
+
+function createCollapsibleSection(
+    containerEl: HTMLElement,
+    title:       string,
+    startCollapsed: boolean = false
+): CollapsibleSection {
+    const sectionEl = containerEl.createEl("div", { cls: "chromadb-section" });
+
+    // Header with toggle
+    const headerEl = sectionEl.createEl("div", { cls: "chromadb-section-header" });
+    const chevron = headerEl.createEl("span", { cls: "chromadb-section-chevron", text: "▼" });
+    headerEl.createEl("span", { cls: "chromadb-section-title", text: title });
+
+    // Content container
+    const contentEl = sectionEl.createEl("div", { cls: "chromadb-section-content" });
+
+    let collapsed = startCollapsed;
+
+    const toggle = (forceState?: boolean) => {
+        collapsed = forceState !== undefined ? forceState : !collapsed;
+        if (collapsed) {
+            contentEl.addClass("collapsed");
+            chevron.textContent = "▶";
+        } else {
+            contentEl.removeClass("collapsed");
+            chevron.textContent = "▼";
+        }
+    };
+
+    // Initial state
+    if (startCollapsed) {
+        toggle(true);
+    }
+
+    // Click to toggle
+    headerEl.addEventListener("click", () => toggle());
+
+    return {
+        headerEl,
+        contentEl,
+        toggle,
+        isCollapsed: () => collapsed,
+    };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Settings Tab
 // ─────────────────────────────────────────────────────────────────────────────
 
 export class ChromaDBSyncSettingTab extends PluginSettingTab {
-    plugin: ChromaDBSyncPlugin;
+    plugin:   ChromaDBSyncPlugin;
+    sections: CollapsibleSection[] = [];
 
     constructor(app: App, plugin: ChromaDBSyncPlugin) {
         super(app, plugin);
@@ -77,14 +133,36 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
     display(): void {
         const { containerEl } = this;
         containerEl.empty();
+        this.sections = [];
+
+        this.addStyles();
 
         // ═════════════════════════════════════════════════════════════════════
-        // Master Control
+        // Header with expand/collapse all
         // ═════════════════════════════════════════════════════════════════════
 
-        containerEl.createEl("h2", { text: "Sync Control" });
+        const headerRow = containerEl.createEl("div", { cls: "chromadb-settings-header" });
+        headerRow.createEl("h2", { text: "ChromaDB Sync Settings" });
 
-        const syncEnabledSetting = new Setting(containerEl)
+        const toggleAllRow = headerRow.createEl("div", { cls: "chromadb-toggle-all" });
+        const expandAllBtn = toggleAllRow.createEl("button", { text: "Expand All", cls: "chromadb-toggle-btn" });
+        const collapseAllBtn = toggleAllRow.createEl("button", { text: "Collapse All", cls: "chromadb-toggle-btn" });
+
+        expandAllBtn.addEventListener("click", () => {
+            this.sections.forEach(s => s.toggle(false));
+        });
+
+        collapseAllBtn.addEventListener("click", () => {
+            this.sections.forEach(s => s.toggle(true));
+        });
+
+        // ═════════════════════════════════════════════════════════════════════
+        // Master Control (always visible)
+        // ═════════════════════════════════════════════════════════════════════
+
+        const masterSection = containerEl.createEl("div", { cls: "chromadb-master-control" });
+
+        const syncEnabledSetting = new Setting(masterSection)
             .setName("Enable sync")
             .setDesc("Master switch - sync is completely disabled when off")
             .addToggle((toggle) =>
@@ -94,6 +172,7 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                         this.plugin.settings.syncEnabled = value;
                         await this.plugin.saveSettings();
                         this.plugin.updateStatusBar();
+                        this.display(); // Refresh to update warning
                     })
             );
 
@@ -105,15 +184,19 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
         }
 
         // ═════════════════════════════════════════════════════════════════════
-        // Folder Filtering
+        // Content Selection (folders + files)
         // ═════════════════════════════════════════════════════════════════════
 
-        containerEl.createEl("h2", { text: "Folder Filtering" });
+        const contentSection = createCollapsibleSection(containerEl, "Content Selection");
+        this.sections.push(contentSection);
 
-        // ─────────────────────────────────────────────────────────────────────
-        // Include Folders (with autocomplete)
-        // ─────────────────────────────────────────────────────────────────────
-        const includeFoldersSetting = new Setting(containerEl)
+        contentSection.contentEl.createEl("p", {
+            text: "Control which files are synced to ChromaDB.",
+            cls:  "setting-item-description",
+        });
+
+        // Folder include
+        const includeFoldersSetting = new Setting(contentSection.contentEl)
             .setName("Include folders")
             .setDesc("Only sync files in these folders. Leave empty to sync entire vault.");
 
@@ -132,10 +215,8 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
             },
         });
 
-        // ─────────────────────────────────────────────────────────────────────
-        // Exclude Folders (with autocomplete)
-        // ─────────────────────────────────────────────────────────────────────
-        const excludeFoldersSetting = new Setting(containerEl)
+        // Folder exclude
+        const excludeFoldersSetting = new Setting(contentSection.contentEl)
             .setName("Exclude folders")
             .setDesc("Folders to exclude from sync.");
 
@@ -154,7 +235,8 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
             },
         });
 
-        new Setting(containerEl)
+        // Pattern exclude
+        new Setting(contentSection.contentEl)
             .setName("Exclude patterns")
             .setDesc("File patterns to exclude (comma-separated, e.g., **/daily/*.md)")
             .addText((text) =>
@@ -170,68 +252,66 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                     })
             );
 
-        // ═════════════════════════════════════════════════════════════════════
-        // File-Level Filtering
-        // ═════════════════════════════════════════════════════════════════════
-
-        containerEl.createEl("h2", { text: "File-Level Filtering" });
-        containerEl.createEl("p", {
-            text: "Explicit file include/exclude lists take precedence over folder rules.",
+        // File-level filtering header
+        contentSection.contentEl.createEl("h4", { text: "File-Level Overrides" });
+        contentSection.contentEl.createEl("p", {
+            text: "Explicit file lists take precedence over folder rules.",
             cls:  "setting-item-description",
         });
 
-        // ─────────────────────────────────────────────────────────────────────
-        // Include Files
-        // ─────────────────────────────────────────────────────────────────────
-        new Setting(containerEl)
-            .setName("Include files")
-            .setDesc("Files to always include (one path per line). Takes precedence over exclude rules.")
-            .addTextArea((text) =>
-                text
-                    .setPlaceholder("path/to/important.md\nother/file.pdf")
-                    .setValue(this.plugin.settings.includeFiles?.join("\n") || "")
-                    .onChange(async (value) => {
-                        this.plugin.settings.includeFiles = value
-                            .split("\n")
-                            .map((s) => s.trim())
-                            .filter((s) => s.length > 0);
-                        await this.plugin.saveSettings();
-                    })
-            );
+        // File include
+        const includeFilesSetting = new Setting(contentSection.contentEl)
+            .setName("Always include files")
+            .setDesc("Files to always sync, regardless of folder rules.");
 
-        // ─────────────────────────────────────────────────────────────────────
-        // Exclude Files
-        // ─────────────────────────────────────────────────────────────────────
-        new Setting(containerEl)
-            .setName("Exclude files")
-            .setDesc("Files to always exclude (one path per line).")
-            .addTextArea((text) =>
-                text
-                    .setPlaceholder("path/to/private.md\nsecrets/config.md")
-                    .setValue(this.plugin.settings.excludeFiles?.join("\n") || "")
-                    .onChange(async (value) => {
-                        this.plugin.settings.excludeFiles = value
-                            .split("\n")
-                            .map((s) => s.trim())
-                            .filter((s) => s.length > 0);
-                        await this.plugin.saveSettings();
-                    })
-            );
+        const includeFilesContainer = includeFilesSetting.settingEl.createEl("div", {
+            cls: "setting-item-control-full",
+        });
+
+        new FileListSetting({
+            app:         this.app,
+            containerEl: includeFilesContainer,
+            files:       this.plugin.settings.includeFiles || [],
+            placeholder: "Type file path...",
+            onChange:    async (files) => {
+                this.plugin.settings.includeFiles = files;
+                await this.plugin.saveSettings();
+            },
+        });
+
+        // File exclude
+        const excludeFilesSetting = new Setting(contentSection.contentEl)
+            .setName("Always exclude files")
+            .setDesc("Files to never sync, regardless of folder rules.");
+
+        const excludeFilesContainer = excludeFilesSetting.settingEl.createEl("div", {
+            cls: "setting-item-control-full",
+        });
+
+        new FileListSetting({
+            app:         this.app,
+            containerEl: excludeFilesContainer,
+            files:       this.plugin.settings.excludeFiles || [],
+            placeholder: "Type file path...",
+            onChange:    async (files) => {
+                this.plugin.settings.excludeFiles = files;
+                await this.plugin.saveSettings();
+            },
+        });
 
         // ═════════════════════════════════════════════════════════════════════
-        // Custom Tags
+        // Tagging
         // ═════════════════════════════════════════════════════════════════════
 
-        containerEl.createEl("h2", { text: "Custom Tags" });
-        containerEl.createEl("p", {
-            text: "Add custom tags to files beyond the auto-derived folder tag.",
+        const taggingSection = createCollapsibleSection(containerEl, "Tagging", true);
+        this.sections.push(taggingSection);
+
+        taggingSection.contentEl.createEl("p", {
+            text: "Customize tags for filtering queries. Tags are auto-derived from parent folder names.",
             cls:  "setting-item-description",
         });
 
-        // ─────────────────────────────────────────────────────────────────────
-        // Additional Tags
-        // ─────────────────────────────────────────────────────────────────────
-        new Setting(containerEl)
+        new Setting(taggingSection.contentEl)
             .setName("Additional tags")
             .setDesc("Add extra tags to specific files. Format: path: tag1, tag2 (one per line)")
             .addTextArea((text) =>
@@ -244,10 +324,7 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                     })
             );
 
-        // ─────────────────────────────────────────────────────────────────────
-        // Tag Overrides
-        // ─────────────────────────────────────────────────────────────────────
-        new Setting(containerEl)
+        new Setting(taggingSection.contentEl)
             .setName("Tag overrides")
             .setDesc("Replace auto-derived tags entirely. Format: path: tag1, tag2 (one per line)")
             .addTextArea((text) =>
@@ -261,14 +338,15 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
             );
 
         // ═════════════════════════════════════════════════════════════════════
-        // Connection Settings
+        // Connection & Sync
         // ═════════════════════════════════════════════════════════════════════
 
-        containerEl.createEl("h2", { text: "Connection" });
+        const connectionSection = createCollapsibleSection(containerEl, "Connection & Sync");
+        this.sections.push(connectionSection);
 
-        new Setting(containerEl)
+        new Setting(connectionSection.contentEl)
             .setName("Backend URL")
-            .setDesc("URL of the obsidian-sync backend API (e.g., http://10.10.10.136:8002)")
+            .setDesc("URL of the obsidian-sync backend API")
             .addText((text) =>
                 text
                     .setPlaceholder("http://localhost:8002")
@@ -279,9 +357,9 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                     })
             );
 
-        new Setting(containerEl)
+        new Setting(connectionSection.contentEl)
             .setName("Collection name")
-            .setDesc("Name of the ChromaDB collection. Leave empty to use vault name.")
+            .setDesc("ChromaDB collection name. Leave empty to use vault name.")
             .addText((text) =>
                 text
                     .setPlaceholder(this.plugin.getVaultName())
@@ -292,12 +370,9 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                     })
             );
 
-        // ─────────────────────────────────────────────────────────────────────
-        // Ollama Model Dropdown
-        // ─────────────────────────────────────────────────────────────────────
-        const ollamaSetting = new Setting(containerEl)
+        new Setting(connectionSection.contentEl)
             .setName("Ollama model")
-            .setDesc("Model to use for AI synthesis. Leave empty for backend default.")
+            .setDesc("Model for AI synthesis. Leave empty for backend default.")
             .addDropdown((dropdown) => {
                 dropdown.addOption("", "(Backend default)");
                 dropdown.setValue(this.plugin.settings.ollamaModel);
@@ -306,25 +381,18 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                     await this.plugin.saveSettings();
                 });
 
-                // Fetch models async and populate dropdown
                 this.plugin.chromaClient.getOllamaModels().then((result) => {
                     for (const model of result.models) {
                         dropdown.addOption(model.name, model.name);
                     }
-                    // Re-set value after options are added
                     dropdown.setValue(this.plugin.settings.ollamaModel);
-                }).catch(() => {
-                    // Ignore errors - dropdown will just have default option
-                });
+                }).catch(() => {});
             });
 
-        // ═════════════════════════════════════════════════════════════════════
-        // Sync Settings
-        // ═════════════════════════════════════════════════════════════════════
+        // Sync timing header
+        connectionSection.contentEl.createEl("h4", { text: "Automatic Sync" });
 
-        containerEl.createEl("h2", { text: "Sync" });
-
-        new Setting(containerEl)
+        new Setting(connectionSection.contentEl)
             .setName("Enable periodic sync")
             .setDesc("Automatically sync modified files at regular intervals")
             .addToggle((toggle) =>
@@ -336,9 +404,9 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                     })
             );
 
-        new Setting(containerEl)
+        new Setting(connectionSection.contentEl)
             .setName("Sync interval (minutes)")
-            .setDesc("How often to sync modified files (when periodic sync is enabled)")
+            .setDesc("How often to sync modified files")
             .addSlider((slider) =>
                 slider
                     .setLimits(1, 60, 1)
@@ -350,9 +418,12 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                     })
             );
 
-        new Setting(containerEl)
+        // Batch settings header
+        connectionSection.contentEl.createEl("h4", { text: "Performance" });
+
+        new Setting(connectionSection.contentEl)
             .setName("Batch size")
-            .setDesc("Number of files to sync per batch (lower = gentler on system)")
+            .setDesc("Files per batch (lower = gentler on system)")
             .addSlider((slider) =>
                 slider
                     .setLimits(5, 50, 5)
@@ -364,9 +435,9 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                     })
             );
 
-        new Setting(containerEl)
+        new Setting(connectionSection.contentEl)
             .setName("Batch delay (seconds)")
-            .setDesc("Pause between batches during full sync (higher = more throttled)")
+            .setDesc("Pause between batches during full sync")
             .addSlider((slider) =>
                 slider
                     .setLimits(0, 10, 1)
@@ -379,14 +450,18 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
             );
 
         // ═════════════════════════════════════════════════════════════════════
-        // Chunking Settings
+        // Document Processing
         // ═════════════════════════════════════════════════════════════════════
 
-        containerEl.createEl("h2", { text: "Chunking" });
+        const processingSection = createCollapsibleSection(containerEl, "Document Processing", true);
+        this.sections.push(processingSection);
 
-        new Setting(containerEl)
+        // Markdown chunking
+        processingSection.contentEl.createEl("h4", { text: "Markdown" });
+
+        new Setting(processingSection.contentEl)
             .setName("Chunk by headers")
-            .setDesc("Split documents at markdown headers (recommended for better context)")
+            .setDesc("Split documents at markdown headers (recommended)")
             .addToggle((toggle) =>
                 toggle
                     .setValue(this.plugin.settings.chunkByHeaders)
@@ -396,9 +471,9 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                     })
             );
 
-        new Setting(containerEl)
+        new Setting(processingSection.contentEl)
             .setName("Max chunk size")
-            .setDesc("Maximum characters per chunk (chunks exceeding this will be split)")
+            .setDesc("Maximum characters per chunk")
             .addText((text) =>
                 text
                     .setPlaceholder("2000")
@@ -412,11 +487,10 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                     })
             );
 
-        // ─────────────────────────────────────────────────────────────────────
-        // PDF Chunking
-        // ─────────────────────────────────────────────────────────────────────
+        // PDF chunking
+        processingSection.contentEl.createEl("h4", { text: "PDF" });
 
-        new Setting(containerEl)
+        new Setting(processingSection.contentEl)
             .setName("PDF chunk size")
             .setDesc("Characters per chunk for PDF files")
             .addText((text) =>
@@ -432,9 +506,9 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                     })
             );
 
-        new Setting(containerEl)
+        new Setting(processingSection.contentEl)
             .setName("PDF chunk overlap")
-            .setDesc("Character overlap between PDF chunks (helps maintain context)")
+            .setDesc("Character overlap between chunks")
             .addText((text) =>
                 text
                     .setPlaceholder("200")
@@ -448,13 +522,10 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                     })
             );
 
-        // ═════════════════════════════════════════════════════════════════════
-        // Metadata Settings
-        // ═════════════════════════════════════════════════════════════════════
+        // Metadata extraction
+        processingSection.contentEl.createEl("h4", { text: "Metadata Extraction" });
 
-        containerEl.createEl("h2", { text: "Metadata" });
-
-        new Setting(containerEl)
+        new Setting(processingSection.contentEl)
             .setName("Include frontmatter")
             .setDesc("Extract YAML frontmatter as searchable metadata")
             .addToggle((toggle) =>
@@ -466,9 +537,9 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                     })
             );
 
-        new Setting(containerEl)
+        new Setting(processingSection.contentEl)
             .setName("Include wikilinks")
-            .setDesc("Extract [[wikilinks]] for graph-based queries")
+            .setDesc("Extract [[wikilinks]] for graph queries")
             .addToggle((toggle) =>
                 toggle
                     .setValue(this.plugin.settings.includeWikilinks)
@@ -478,7 +549,7 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                     })
             );
 
-        new Setting(containerEl)
+        new Setting(processingSection.contentEl)
             .setName("Include tags")
             .setDesc("Extract #tags as searchable metadata")
             .addToggle((toggle) =>
@@ -491,12 +562,13 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
             );
 
         // ═════════════════════════════════════════════════════════════════════
-        // Actions
+        // Maintenance
         // ═════════════════════════════════════════════════════════════════════
 
-        containerEl.createEl("h2", { text: "Actions" });
+        const maintenanceSection = createCollapsibleSection(containerEl, "Maintenance");
+        this.sections.push(maintenanceSection);
 
-        new Setting(containerEl)
+        new Setting(maintenanceSection.contentEl)
             .setName("Test connection")
             .setDesc("Verify backend server is reachable")
             .addButton((btn) =>
@@ -514,35 +586,33 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                 })
             );
 
-        new Setting(containerEl)
+        new Setting(maintenanceSection.contentEl)
             .setName("Preview sync")
-            .setDesc("Show what would be synced without actually syncing (dry run)")
+            .setDesc("Show what would be synced (dry run)")
             .addButton((btn) =>
                 btn.setButtonText("Preview").onClick(async () => {
                     await this.plugin.runDryRun();
                 })
             );
 
-        new Setting(containerEl)
-            .setName("Sync included folders")
-            .setDesc("Sync all files in configured include folders (or entire vault if none specified)")
+        new Setting(maintenanceSection.contentEl)
+            .setName("Sync all files")
+            .setDesc("Full sync of all included files")
             .addButton((btn) =>
                 btn.setButtonText("Sync All").onClick(async () => {
                     if (!this.plugin.settings.syncEnabled) {
-                        new Notice("Sync is disabled. Enable it first in Sync Control.");
+                        new Notice("Sync is disabled. Enable it first.");
                         return;
                     }
                     await this.plugin.runFullSync();
                 })
             );
 
-        // ─────────────────────────────────────────────────────────────────────
-        // Purge Collection (Dangerous)
-        // ─────────────────────────────────────────────────────────────────────
+        // Purge (dangerous)
         const collectionName = this.plugin.getCollectionName();
-        const purgeSetting = new Setting(containerEl)
+        const purgeSetting = new Setting(maintenanceSection.contentEl)
             .setName("Purge collection")
-            .setDesc(`Permanently delete all data in "${collectionName}". This cannot be undone.`);
+            .setDesc(`Permanently delete all data in "${collectionName}".`);
 
         purgeSetting.descEl.addClass("mod-warning");
 
@@ -555,10 +625,8 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                 .setWarning()
                 .onClick(async () => {
                     if (purgeConfirmStep === 0) {
-                        // First click: show "Are you sure?"
                         purgeConfirmStep = 1;
                         btn.setButtonText("Are you sure?");
-                        // Reset after 3 seconds if not clicked
                         setTimeout(() => {
                             if (purgeConfirmStep === 1) {
                                 purgeConfirmStep = 0;
@@ -566,14 +634,12 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                             }
                         }, 3000);
                     } else if (purgeConfirmStep === 1) {
-                        // Second click: show "Type collection name"
                         purgeConfirmStep = 2;
                         btn.setButtonText("CONFIRM");
 
-                        // Create inline input for collection name confirmation
                         const confirmInput = purgeSetting.controlEl.createEl("input", {
                             type:        "text",
-                            placeholder: `Type "${collectionName}" to confirm`,
+                            placeholder: `Type "${collectionName}"`,
                             cls:         "purge-confirm-input",
                         });
                         confirmInput.style.marginRight = "8px";
@@ -581,22 +647,21 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                         purgeSetting.controlEl.insertBefore(confirmInput, purgeBtn);
                         confirmInput.focus();
 
-                        // Update button handler for final confirmation
                         const originalOnClick = btn.buttonEl.onclick;
                         btn.buttonEl.onclick = async () => {
                             if (confirmInput.value === collectionName) {
                                 try {
                                     await this.plugin.chromaClient.deleteCollection();
-                                    new Notice(`Purged collection: ${collectionName}`);
+                                    new Notice(`Purged: ${collectionName}`);
                                     confirmInput.remove();
                                     purgeConfirmStep = 0;
                                     btn.setButtonText("Purge");
                                     btn.buttonEl.onclick = originalOnClick;
                                 } catch (e) {
-                                    new Notice(`Failed to purge: ${e.message}`);
+                                    new Notice(`Failed: ${e.message}`);
                                 }
                             } else {
-                                new Notice("Collection name doesn't match. Purge cancelled.");
+                                new Notice("Name doesn't match. Cancelled.");
                                 confirmInput.remove();
                                 purgeConfirmStep = 0;
                                 btn.setButtonText("Purge");
@@ -604,7 +669,6 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                             }
                         };
 
-                        // Reset on escape
                         confirmInput.addEventListener("keydown", (e) => {
                             if (e.key === "Escape") {
                                 confirmInput.remove();
@@ -617,15 +681,12 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                 });
         });
 
-        // ═════════════════════════════════════════════════════════════════════
-        // Debug
-        // ═════════════════════════════════════════════════════════════════════
+        // Debug section
+        maintenanceSection.contentEl.createEl("h4", { text: "Debug" });
 
-        containerEl.createEl("h2", { text: "Debug" });
-
-        new Setting(containerEl)
+        new Setting(maintenanceSection.contentEl)
             .setName("Enable debug logging")
-            .setDesc("Write debug logs to chromadb-sync-debug.log in the plugin folder")
+            .setDesc("Write logs to chromadb-sync-debug.log")
             .addToggle((toggle) =>
                 toggle
                     .setValue(this.plugin.settings.debugEnabled)
@@ -636,9 +697,9 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                     })
             );
 
-        new Setting(containerEl)
+        new Setting(maintenanceSection.contentEl)
             .setName("Clear debug log")
-            .setDesc("Delete contents of the debug log file")
+            .setDesc("Delete log file contents")
             .addButton((btn) =>
                 btn.setButtonText("Clear").onClick(async () => {
                     await this.plugin.logger.clear();
@@ -651,10 +712,6 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
     // File Tags Helpers
     // ─────────────────────────────────────────────────────────────────────────
 
-    /**
-     * Format file tags map as text for display.
-     * Format: "path: tag1, tag2" (one per line)
-     */
     private formatFileTags(tags: Record<string, string[]> | undefined): string {
         if (!tags) return "";
         return Object.entries(tags)
@@ -662,10 +719,6 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
             .join("\n");
     }
 
-    /**
-     * Parse file tags text into map.
-     * Format: "path: tag1, tag2" (one per line)
-     */
     private parseFileTags(text: string): Record<string, string[]> {
         const result: Record<string, string[]> = {};
         const lines = text.split("\n");
@@ -693,5 +746,130 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
         }
 
         return result;
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Styles
+    // ─────────────────────────────────────────────────────────────────────────
+
+    private addStyles(): void {
+        if (document.getElementById("chromadb-settings-styles")) {
+            return;
+        }
+
+        const style = document.createElement("style");
+        style.id = "chromadb-settings-styles";
+        style.textContent = `
+            /* Header row */
+            .chromadb-settings-header {
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+                margin-bottom: 16px;
+                padding-bottom: 12px;
+                border-bottom: 1px solid var(--background-modifier-border);
+            }
+
+            .chromadb-settings-header h2 {
+                margin: 0;
+            }
+
+            .chromadb-toggle-all {
+                display: flex;
+                gap: 8px;
+            }
+
+            .chromadb-toggle-btn {
+                padding: 4px 10px;
+                font-size: 12px;
+                border: 1px solid var(--background-modifier-border);
+                border-radius: 4px;
+                background: var(--background-secondary);
+                cursor: pointer;
+            }
+
+            .chromadb-toggle-btn:hover {
+                background: var(--background-modifier-hover);
+            }
+
+            /* Master control */
+            .chromadb-master-control {
+                padding: 12px;
+                margin-bottom: 16px;
+                background: var(--background-secondary);
+                border-radius: 8px;
+                border-left: 4px solid var(--interactive-accent);
+            }
+
+            .chromadb-master-control .setting-item {
+                border: none;
+                padding: 0;
+            }
+
+            /* Collapsible sections */
+            .chromadb-section {
+                margin-bottom: 12px;
+                border: 1px solid var(--background-modifier-border);
+                border-radius: 8px;
+                overflow: hidden;
+            }
+
+            .chromadb-section-header {
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                padding: 12px 16px;
+                background: var(--background-secondary);
+                cursor: pointer;
+                user-select: none;
+            }
+
+            .chromadb-section-header:hover {
+                background: var(--background-modifier-hover);
+            }
+
+            .chromadb-section-chevron {
+                font-size: 10px;
+                color: var(--text-muted);
+                transition: transform 0.15s ease;
+            }
+
+            .chromadb-section-title {
+                font-weight: 600;
+                font-size: 14px;
+            }
+
+            .chromadb-section-content {
+                padding: 12px 16px;
+                border-top: 1px solid var(--background-modifier-border);
+            }
+
+            .chromadb-section-content.collapsed {
+                display: none;
+            }
+
+            .chromadb-section-content h4 {
+                margin: 16px 0 8px 0;
+                padding-top: 12px;
+                border-top: 1px solid var(--background-modifier-border);
+                font-size: 13px;
+                color: var(--text-muted);
+            }
+
+            .chromadb-section-content h4:first-child {
+                margin-top: 4px;
+                padding-top: 0;
+                border-top: none;
+            }
+
+            /* Text areas in settings */
+            .chromadb-section-content textarea {
+                width: 100%;
+                min-height: 80px;
+                font-family: var(--font-monospace);
+                font-size: 12px;
+            }
+        `;
+        document.head.appendChild(style);
     }
 }
