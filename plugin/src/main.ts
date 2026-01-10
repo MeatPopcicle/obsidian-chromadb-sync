@@ -288,6 +288,159 @@ class FolderTagEditorModal extends Modal {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// AI Result Modal
+// ─────────────────────────────────────────────────────────────────────────────
+
+class AIResultModal extends Modal {
+    private title:   string;
+    private content: string;
+    private sources: any[];
+
+    constructor(app: App, title: string, content: string, sources: any[] = []) {
+        super(app);
+        this.title   = title;
+        this.content = content;
+        this.sources = sources;
+    }
+
+    onOpen() {
+        const { contentEl } = this;
+        contentEl.empty();
+        contentEl.addClass("chromadb-ai-result-modal");
+
+        contentEl.createEl("h2", { text: this.title });
+
+        const contentDiv = contentEl.createEl("div", { cls: "chromadb-ai-content" });
+        contentDiv.style.whiteSpace = "pre-wrap";
+        contentDiv.style.lineHeight = "1.6";
+        contentDiv.style.maxHeight = "400px";
+        contentDiv.style.overflowY = "auto";
+        contentDiv.style.padding = "12px";
+        contentDiv.style.background = "var(--background-secondary)";
+        contentDiv.style.borderRadius = "6px";
+        contentDiv.style.marginBottom = "16px";
+        contentDiv.textContent = this.content;
+
+        if (this.sources && this.sources.length > 0) {
+            const sourcesDiv = contentEl.createEl("div", { cls: "chromadb-ai-sources" });
+            sourcesDiv.createEl("h4", { text: "Sources" });
+
+            for (const src of this.sources) {
+                const srcEl = sourcesDiv.createEl("div", { cls: "chromadb-source-item" });
+                srcEl.style.padding = "6px 10px";
+                srcEl.style.marginBottom = "4px";
+                srcEl.style.background = "var(--background-secondary)";
+                srcEl.style.borderRadius = "4px";
+                srcEl.style.cursor = "pointer";
+                srcEl.textContent = src.filename || src.source;
+
+                srcEl.addEventListener("click", async () => {
+                    const file = this.app.vault.getAbstractFileByPath(src.source);
+                    if (file instanceof TFile) {
+                        await this.app.workspace.getLeaf().openFile(file);
+                        this.close();
+                    }
+                });
+            }
+        }
+
+        const closeBtn = contentEl.createEl("button", { text: "Close", cls: "mod-cta" });
+        closeBtn.style.marginTop = "12px";
+        closeBtn.addEventListener("click", () => this.close());
+    }
+
+    onClose() {
+        const { contentEl } = this;
+        contentEl.empty();
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Related Notes Modal
+// ─────────────────────────────────────────────────────────────────────────────
+
+class RelatedNotesModal extends Modal {
+    private sourceNote: string;
+    private results:    any[];
+
+    constructor(app: App, sourceNote: string, results: any[]) {
+        super(app);
+        this.sourceNote = sourceNote;
+        this.results    = results;
+    }
+
+    onOpen() {
+        const { contentEl } = this;
+        contentEl.empty();
+        contentEl.addClass("chromadb-related-modal");
+
+        contentEl.createEl("h2", { text: `Related to: ${this.sourceNote}` });
+
+        const listEl = contentEl.createEl("div", { cls: "chromadb-related-list" });
+        listEl.style.maxHeight = "400px";
+        listEl.style.overflowY = "auto";
+
+        for (const result of this.results) {
+            const source   = result.metadata?.source || "Unknown";
+            const filename = source.split("/").pop()?.replace(/\.[^/.]+$/, "") || source;
+            const preview  = result.document?.slice(0, 150) || "";
+            const score    = (1 - result.distance).toFixed(3);
+
+            const itemEl = listEl.createEl("div", { cls: "chromadb-related-item" });
+            itemEl.style.padding = "10px 12px";
+            itemEl.style.marginBottom = "6px";
+            itemEl.style.background = "var(--background-secondary)";
+            itemEl.style.borderRadius = "6px";
+            itemEl.style.cursor = "pointer";
+
+            const headerEl = itemEl.createEl("div", { cls: "chromadb-related-header" });
+            headerEl.style.display = "flex";
+            headerEl.style.justifyContent = "space-between";
+            headerEl.style.marginBottom = "4px";
+
+            headerEl.createEl("span", { text: filename, cls: "chromadb-related-name" });
+            const scoreEl = headerEl.createEl("span", { text: score, cls: "chromadb-related-score" });
+            scoreEl.style.color = "var(--text-muted)";
+            scoreEl.style.fontSize = "0.85em";
+
+            const previewEl = itemEl.createEl("div", { cls: "chromadb-related-preview" });
+            previewEl.style.fontSize = "0.85em";
+            previewEl.style.color = "var(--text-muted)";
+            previewEl.style.overflow = "hidden";
+            previewEl.style.textOverflow = "ellipsis";
+            previewEl.style.whiteSpace = "nowrap";
+            previewEl.textContent = preview + (preview.length >= 150 ? "..." : "");
+
+            itemEl.addEventListener("click", async () => {
+                const file = this.app.vault.getAbstractFileByPath(source);
+                if (file instanceof TFile) {
+                    await this.app.workspace.getLeaf().openFile(file);
+                    this.close();
+                } else {
+                    new Notice(`File not found: ${source}`);
+                }
+            });
+
+            itemEl.addEventListener("mouseenter", () => {
+                itemEl.style.background = "var(--background-modifier-hover)";
+            });
+            itemEl.addEventListener("mouseleave", () => {
+                itemEl.style.background = "var(--background-secondary)";
+            });
+        }
+
+        const closeBtn = contentEl.createEl("button", { text: "Close", cls: "mod-cta" });
+        closeBtn.style.marginTop = "12px";
+        closeBtn.addEventListener("click", () => this.close());
+    }
+
+    onClose() {
+        const { contentEl } = this;
+        contentEl.empty();
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Main Plugin
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -675,8 +828,73 @@ export default class ChromaDBSyncPlugin extends Plugin {
                             });
                     });
 
+                    // ─────────────────────────────────────────────────────────
+                    // AI Actions
+                    // ─────────────────────────────────────────────────────────
+                    menu.addItem((item) => {
+                        item.setTitle("Summarize with AI")
+                            .setIcon("file-text")
+                            .onClick(async () => {
+                                await this.aiSummarizeFile(file);
+                            });
+                    });
+
+                    menu.addItem((item) => {
+                        item.setTitle("Find related notes")
+                            .setIcon("git-branch")
+                            .onClick(async () => {
+                                await this.aiFindRelated(file);
+                            });
+                    });
+
+                    menu.addItem((item) => {
+                        item.setTitle("Ask about this note...")
+                            .setIcon("message-circle")
+                            .onClick(async () => {
+                                await this.aiAskAboutFile(file);
+                            });
+                    });
+
                     menu.addSeparator();
                 }
+            })
+        );
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Editor context menu (for selected text)
+        // ─────────────────────────────────────────────────────────────────────
+        this.registerEvent(
+            this.app.workspace.on("editor-menu", (menu: Menu, editor, view) => {
+                const selection = editor.getSelection();
+                if (!selection || selection.trim().length === 0) return;
+
+                menu.addSeparator();
+
+                menu.addItem((item) => {
+                    item.setTitle("Explain with AI")
+                        .setIcon("help-circle")
+                        .onClick(async () => {
+                            await this.aiExplainText(selection);
+                        });
+                });
+
+                menu.addItem((item) => {
+                    item.setTitle("Summarize with AI")
+                        .setIcon("file-text")
+                        .onClick(async () => {
+                            await this.aiSummarizeText(selection);
+                        });
+                });
+
+                menu.addItem((item) => {
+                    item.setTitle("Ask about selection...")
+                        .setIcon("message-circle")
+                        .onClick(async () => {
+                            await this.aiAskAboutText(selection);
+                        });
+                });
+
+                menu.addSeparator();
             })
         );
 
@@ -941,6 +1159,131 @@ export default class ChromaDBSyncPlugin extends Plugin {
         // Show preview modal
         const modal = new DryRunModal(this.app, preview, this.settings, this.getCollectionName());
         modal.open();
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // AI Context Actions
+    // ─────────────────────────────────────────────────────────────────────────
+
+    async aiSummarizeFile(file: TFile): Promise<void> {
+        new Notice(`Summarizing ${file.basename}...`);
+
+        try {
+            const content = await this.app.vault.cachedRead(file);
+            const model = this.settings.ollamaModel || undefined;
+
+            const result = await this.chromaClient.synthesize(
+                `Please provide a concise summary of the following document:\n\n${content.slice(0, 6000)}`,
+                3,
+                model
+            );
+
+            // Show result in a modal
+            new AIResultModal(
+                this.app,
+                `Summary: ${file.basename}`,
+                result.answer,
+                result.sources
+            ).open();
+
+        } catch (error) {
+            new Notice(`Error: ${error.message}`);
+        }
+    }
+
+    async aiFindRelated(file: TFile): Promise<void> {
+        new Notice(`Finding notes related to ${file.basename}...`);
+
+        try {
+            // Use the file content to find similar documents
+            const content = await this.app.vault.cachedRead(file);
+            const searchQuery = content.slice(0, 1000); // Use first 1000 chars as query
+
+            const results = await this.chromaClient.query(searchQuery, 10);
+
+            // Filter out the source file itself
+            const related = results.filter((r: any) => r.metadata?.source !== file.path);
+
+            if (related.length === 0) {
+                new Notice("No related notes found");
+                return;
+            }
+
+            // Show results in a modal
+            new RelatedNotesModal(this.app, file.basename, related).open();
+
+        } catch (error) {
+            new Notice(`Error: ${error.message}`);
+        }
+    }
+
+    async aiAskAboutFile(file: TFile): Promise<void> {
+        // Open the sidebar and switch to chat tab with this file as context
+        await this.toggleView();
+
+        // Give the view time to render
+        setTimeout(() => {
+            const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_CHROMADB);
+            if (leaves.length > 0) {
+                const view = leaves[0].view as any;
+                if (view && typeof view.setContextFile === "function") {
+                    view.setContextFile(file);
+                }
+            }
+        }, 100);
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // AI Text Actions (for selected text)
+    // ─────────────────────────────────────────────────────────────────────────
+
+    async aiExplainText(text: string): Promise<void> {
+        new Notice("Explaining...");
+
+        try {
+            const model = this.settings.ollamaModel || undefined;
+            const result = await this.chromaClient.synthesize(
+                `Please explain the following text in clear, simple terms:\n\n"${text.slice(0, 3000)}"`,
+                3,
+                model
+            );
+
+            new AIResultModal(this.app, "Explanation", result.answer, result.sources).open();
+        } catch (error) {
+            new Notice(`Error: ${error.message}`);
+        }
+    }
+
+    async aiSummarizeText(text: string): Promise<void> {
+        new Notice("Summarizing...");
+
+        try {
+            const model = this.settings.ollamaModel || undefined;
+            const result = await this.chromaClient.synthesize(
+                `Please provide a concise summary of the following text:\n\n"${text.slice(0, 4000)}"`,
+                3,
+                model
+            );
+
+            new AIResultModal(this.app, "Summary", result.answer, result.sources).open();
+        } catch (error) {
+            new Notice(`Error: ${error.message}`);
+        }
+    }
+
+    async aiAskAboutText(text: string): Promise<void> {
+        // Open sidebar and pre-fill with the selected text
+        await this.toggleView();
+
+        setTimeout(() => {
+            const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_CHROMADB);
+            if (leaves.length > 0) {
+                const view = leaves[0].view as any;
+                if (view && typeof view.setContextText === "function") {
+                    view.setContextText(text);
+                }
+            }
+        }, 100);
     }
 
     // ─────────────────────────────────────────────────────────────────────────

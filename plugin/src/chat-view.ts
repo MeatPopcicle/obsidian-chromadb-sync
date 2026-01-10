@@ -169,6 +169,55 @@ export class ChromaDBView extends ItemView {
         }
     }
 
+    /**
+     * Set a file as context for the chat and switch to chat tab.
+     * Called from "Ask about this note..." context menu action.
+     */
+    setContextFile(file: TFile): void {
+        // Switch to chat tab
+        this.activeTab = "chat";
+        this.renderContent();
+
+        // Add the file to mentioned notes
+        if (!this.mentionedNotes.includes(file.path)) {
+            this.mentionedNotes.push(file.path);
+        }
+
+        // Pre-fill the input with a reference
+        if (this.inputEl) {
+            this.inputEl.value = `@[[${file.basename}]] `;
+            this.inputEl.focus();
+        }
+    }
+
+    /**
+     * Set selected text as context for the chat.
+     * Called from "Ask about selection..." editor context menu action.
+     */
+    setContextText(text: string): void {
+        // Switch to chat tab
+        this.activeTab = "chat";
+        this.renderContent();
+
+        // Add a message showing the context
+        const contextMsg: ChatMessage = {
+            id:        Date.now().toString(),
+            role:      "user",
+            content:   `[Selected text]:\n"${text.slice(0, 500)}${text.length > 500 ? "..." : ""}"`,
+            timestamp: Date.now(),
+        };
+        this.chatMessages.push(contextMsg);
+
+        // Re-render to show the context
+        this.renderContent();
+
+        // Focus input for the question
+        if (this.inputEl) {
+            this.inputEl.placeholder = "Ask about this selection...";
+            this.inputEl.focus();
+        }
+    }
+
     // ─────────────────────────────────────────────────────────────────────────
     // Tab Bar
     // ─────────────────────────────────────────────────────────────────────────
@@ -947,10 +996,14 @@ export class ChromaDBView extends ItemView {
         this.renderSuggestions();
     }
 
+    private previewEl: HTMLElement | null = null;
+    private previewTimeout: number | null = null;
+
     private renderSuggestions(): void {
         if (!this.suggestionEl) return;
 
         this.suggestionEl.empty();
+        this.hidePreview();
 
         if (this.suggestions.length === 0) {
             this.hideSuggestions();
@@ -985,8 +1038,71 @@ export class ChromaDBView extends ItemView {
 
             item.addEventListener("mouseenter", () => {
                 this.selectedIndex = i;
-                this.renderSuggestions();
+                // Don't re-render (causes flicker), just update selected class
+                this.suggestionEl?.querySelectorAll(".chromadb-suggestion-item").forEach((el, idx) => {
+                    el.toggleClass("selected", idx === i);
+                });
+
+                // Show preview for notes after a short delay
+                if (suggestion.type === "note") {
+                    this.schedulePreview(suggestion.value, item);
+                } else {
+                    this.hidePreview();
+                }
             });
+
+            item.addEventListener("mouseleave", () => {
+                this.cancelPreview();
+            });
+        }
+    }
+
+    private schedulePreview(filePath: string, anchorEl: HTMLElement): void {
+        this.cancelPreview();
+        this.previewTimeout = window.setTimeout(() => {
+            this.showNotePreview(filePath, anchorEl);
+        }, 300);
+    }
+
+    private cancelPreview(): void {
+        if (this.previewTimeout !== null) {
+            window.clearTimeout(this.previewTimeout);
+            this.previewTimeout = null;
+        }
+    }
+
+    private async showNotePreview(filePath: string, anchorEl: HTMLElement): Promise<void> {
+        const file = this.app.vault.getAbstractFileByPath(filePath);
+        if (!(file instanceof TFile)) return;
+
+        try {
+            const content = await this.app.vault.cachedRead(file);
+            const preview = content.slice(0, 500);
+
+            // Create or update preview element
+            if (!this.previewEl) {
+                this.previewEl = document.body.createEl("div", { cls: "chromadb-note-preview" });
+            }
+
+            this.previewEl.empty();
+            this.previewEl.createEl("div", { cls: "chromadb-preview-title", text: file.basename });
+            this.previewEl.createEl("div", { cls: "chromadb-preview-content", text: preview + (content.length > 500 ? "..." : "") });
+
+            // Position near the anchor
+            const rect = anchorEl.getBoundingClientRect();
+            this.previewEl.style.top = `${rect.top}px`;
+            this.previewEl.style.left = `${rect.left - 320}px`;
+            this.previewEl.style.display = "block";
+
+        } catch (error) {
+            // Silently fail
+        }
+    }
+
+    private hidePreview(): void {
+        this.cancelPreview();
+        if (this.previewEl) {
+            this.previewEl.style.display = "none";
         }
     }
 
@@ -1693,6 +1809,43 @@ export class ChromaDBView extends ItemView {
                 white-space: nowrap;
                 overflow: hidden;
                 text-overflow: ellipsis;
+            }
+
+            /* ───────────────────────────────────────────────────────────────────────
+               Note Preview Tooltip
+               ─────────────────────────────────────────────────────────────────────── */
+
+            .chromadb-note-preview {
+                position: fixed;
+                width: 300px;
+                max-height: 250px;
+                background: var(--background-primary);
+                border: 1px solid var(--background-modifier-border);
+                border-radius: var(--radius-m);
+                box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2);
+                padding: 12px;
+                z-index: 1000;
+                display: none;
+                overflow: hidden;
+            }
+
+            .chromadb-preview-title {
+                font-weight: 600;
+                font-size: 0.95em;
+                margin-bottom: 8px;
+                padding-bottom: 6px;
+                border-bottom: 1px solid var(--background-modifier-border);
+                color: var(--text-normal);
+            }
+
+            .chromadb-preview-content {
+                font-size: 0.85em;
+                color: var(--text-muted);
+                line-height: 1.5;
+                max-height: 180px;
+                overflow: hidden;
+                white-space: pre-wrap;
+                word-wrap: break-word;
             }
 
             /* ───────────────────────────────────────────────────────────────────────

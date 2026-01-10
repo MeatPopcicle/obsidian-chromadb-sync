@@ -219,7 +219,8 @@ export class ChromaDBClient {
         content:        string,
         chunkByHeaders: boolean = true,
         maxChunkSize:   number  = 2000,
-        folderTags?:    string  // Pipe-delimited: "|tag1|tag2|"
+        folderTags?:    string,  // Pipe-delimited: "|tag1|tag2|"
+        modifiedTime?:  number   // Unix timestamp in milliseconds
     ): Promise<SyncResponse> {
         this.log("Syncing markdown", { filePath, folderTags });
 
@@ -230,6 +231,7 @@ export class ChromaDBClient {
             chunk_by_headers: chunkByHeaders,
             max_chunk_size:   maxChunkSize,
             folder_tags:      folderTags || "",
+            modified_time:    modifiedTime || Date.now(),
         });
 
         if (response.status !== 200) {
@@ -252,7 +254,8 @@ export class ChromaDBClient {
         fileData:     ArrayBuffer,
         chunkSize:    number = 1000,
         chunkOverlap: number = 200,
-        folderTags?:  string  // Pipe-delimited: "|tag1|tag2|"
+        folderTags?:  string,  // Pipe-delimited: "|tag1|tag2|"
+        modifiedTime?: number  // Unix timestamp in milliseconds
     ): Promise<SyncResponse> {
         this.log("Syncing PDF", { filePath, folderTags });
 
@@ -289,6 +292,12 @@ export class ChromaDBClient {
         parts.push(`Content-Disposition: form-data; name="folder_tags"`);
         parts.push("");
         parts.push(folderTags || "");
+
+        // Modified time
+        parts.push(`--${boundary}`);
+        parts.push(`Content-Disposition: form-data; name="modified_time"`);
+        parts.push("");
+        parts.push(String(modifiedTime || Date.now()));
 
         // Build the text portion
         const textPart = parts.join("\r\n") + "\r\n";

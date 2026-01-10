@@ -308,15 +308,17 @@ export class SyncManager {
     }
 
     private async syncMarkdownFile(file: TFile): Promise<{ chunks: number; skipped: boolean }> {
-        const content    = await this.app.vault.read(file);
-        const folderTags = this.getFolderTags(file.path);
+        const content      = await this.app.vault.read(file);
+        const folderTags   = this.getFolderTags(file.path);
+        const modifiedTime = file.stat.mtime;
 
         const result = await this.chromaClient.syncMarkdown(
             file.path,
             content,
             this.settings.chunkByHeaders,
             this.settings.maxChunkSize,
-            folderTags
+            folderTags,
+            modifiedTime
         );
 
         this.log("Markdown synced", { path: file.path, chunks: result.chunks, skipped: result.skipped, folderTags });
@@ -324,15 +326,17 @@ export class SyncManager {
     }
 
     private async syncPdfFile(file: TFile): Promise<{ chunks: number; skipped: boolean }> {
-        const data       = await this.app.vault.readBinary(file);
-        const folderTags = this.getFolderTags(file.path);
+        const data         = await this.app.vault.readBinary(file);
+        const folderTags   = this.getFolderTags(file.path);
+        const modifiedTime = file.stat.mtime;
 
         const result = await this.chromaClient.syncPdf(
             file.path,
             data,
             this.settings.pdfChunkSize,
             this.settings.pdfChunkOverlap,
-            folderTags
+            folderTags,
+            modifiedTime
         );
 
         this.log("PDF synced", { path: file.path, chunks: result.chunks, skipped: result.skipped, folderTags });
