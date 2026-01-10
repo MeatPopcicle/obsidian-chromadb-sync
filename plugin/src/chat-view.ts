@@ -748,11 +748,63 @@ export class ChromaDBView extends ItemView {
             }
 
             case "summarize": {
+                // If no args and no mentions, use the active note
                 if (!args && this.mentionedNotes.length === 0) {
-                    new Notice("Usage: /summarize @[[note]] or /summarize <topic>");
+                    const activeFile = this.app.workspace.getActiveFile();
+                    if (!activeFile) {
+                        new Notice("No active note. Use /summarize @[[note]] to specify one.");
+                        return true;
+                    }
+                    // Add active file to mentioned notes for context
+                    this.mentionedNotes.push(activeFile.path);
+
+                    // Show user message
+                    const userMsg: ChatMessage = {
+                        id:        Date.now().toString(),
+                        role:      "user",
+                        content:   `/summarize [[${activeFile.basename}]]`,
+                        timestamp: Date.now(),
+                    };
+                    this.chatMessages.push(userMsg);
+                    this.renderChatMessage(messagesEl, userMsg);
+
+                    // Show loading
+                    const loadingEl = messagesEl.createEl("div", {
+                        cls:  "chromadb-message chromadb-message-assistant chromadb-loading",
+                        text: "Summarizing...",
+                    });
+                    messagesEl.scrollTop = messagesEl.scrollHeight;
+
+                    // Get note content and summarize
+                    try {
+                        const content = await this.app.vault.cachedRead(activeFile);
+                        const model = this.plugin.settings.ollamaModel || undefined;
+                        const result = await this.plugin.chromaClient.synthesize(
+                            `Please summarize the following note:\n\n${content.slice(0, 4000)}`,
+                            3,
+                            model
+                        );
+
+                        loadingEl.remove();
+
+                        const msg: ChatMessage = {
+                            id:        (Date.now() + 1).toString(),
+                            role:      "assistant",
+                            content:   result.answer,
+                            timestamp: Date.now(),
+                        };
+                        this.chatMessages.push(msg);
+                        this.renderChatMessage(messagesEl, msg);
+                    } catch (error) {
+                        loadingEl.remove();
+                        new Notice(`Error: ${error.message}`);
+                    }
+
+                    this.mentionedNotes = [];
+                    messagesEl.scrollTop = messagesEl.scrollHeight;
                     return true;
                 }
-                // Let it fall through to normal processing with the summarize prompt
+                // If there are mentions or args, fall through to normal processing
                 return false;
             }
 
