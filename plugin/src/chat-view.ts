@@ -3,7 +3,7 @@
 // Right sidebar panel with Search, Chat, and Sync tabs
 // ════════════════════════════════════════════════════════════════════════════
 
-import { ItemView, WorkspaceLeaf, Setting, TFile, Notice, setIcon } from "obsidian";
+import { ItemView, WorkspaceLeaf, Setting, TFile, TFolder, Notice, setIcon } from "obsidian";
 import type ChromaDBSyncPlugin from "./main";
 
 export const VIEW_TYPE_CHROMADB = "chromadb-assistant-view";
@@ -13,6 +13,21 @@ export const VIEW_TYPE_CHROMADB = "chromadb-assistant-view";
 // ─────────────────────────────────────────────────────────────────────────────
 
 type TabType = "search" | "chat" | "sync";
+
+interface SuggestionItem {
+    type:        "note" | "folder" | "command";
+    label:       string;
+    value:       string;
+    description?: string;
+    icon?:       string;
+}
+
+interface SlashCommand {
+    name:        string;
+    description: string;
+    icon:        string;
+    action:      (query: string, context: string[]) => Promise<string> | string;
+}
 
 interface ChatMessage {
     id:        string;
@@ -58,6 +73,25 @@ export class ChromaDBView extends ItemView {
     synthesizeMode:   boolean = false;
     filterTag:        string = "";
     syncRefreshTimer: number | null = null;
+
+    // Autocomplete state
+    private suggestionEl:       HTMLElement | null = null;
+    private suggestions:        SuggestionItem[] = [];
+    private selectedIndex:      number = 0;
+    private triggerStart:       number = -1;
+    private triggerType:        "@" | "/" | null = null;
+    private mentionedNotes:     string[] = [];  // Notes referenced with @
+
+    // Slash commands
+    private slashCommands: SlashCommand[] = [
+        { name: "summarize", description: "Summarize a note",              icon: "file-text",   action: (q) => `/summarize ${q}` },
+        { name: "explain",   description: "Explain a concept",             icon: "help-circle", action: (q) => `/explain ${q}` },
+        { name: "related",   description: "Find related notes",            icon: "git-branch",  action: (q) => `/related ${q}` },
+        { name: "ask",       description: "Ask about your vault",          icon: "message-circle", action: (q) => q },
+        { name: "search",    description: "Semantic search",               icon: "search",      action: (q) => `/search ${q}` },
+        { name: "tags",      description: "List available folder tags",    icon: "tag",         action: () => "/tags" },
+        { name: "clear",     description: "Clear chat history",            icon: "trash-2",     action: () => "/clear" },
+    ];
 
     // Cached stats to avoid hammering the backend
     private cachedStats: { chunkCount: number; folderTagCount: number } | null = null;
@@ -476,7 +510,7 @@ export class ChromaDBView extends ItemView {
         if (this.chatMessages.length === 0) {
             messagesEl.createEl("div", {
                 cls:  "chromadb-placeholder",
-                text: "Ask questions about your vault. Context from relevant documents will be included automatically.",
+                text: "Ask questions about your vault.\n\nTips:\n• Type @ to mention notes or folders\n• Type / for commands\n• Context is included automatically",
             });
         } else {
             for (const msg of this.chatMessages) {
@@ -484,13 +518,17 @@ export class ChromaDBView extends ItemView {
             }
         }
 
-        // Input area
-        const inputArea = wrapper.createEl("div", { cls: "chromadb-input-area" });
+        // Input area (with relative positioning for autocomplete)
+        const inputArea = wrapper.createEl("div", { cls: "chromadb-input-area chromadb-input-area-chat" });
+
+        // Suggestion popup container (positioned above input)
+        this.suggestionEl = inputArea.createEl("div", { cls: "chromadb-suggestions hidden" });
+
         const inputRow = inputArea.createEl("div", { cls: "chromadb-input-row" });
 
         this.inputEl = inputRow.createEl("input", {
             type:        "text",
-            placeholder: "Ask a question...",
+            placeholder: "Ask a question... (@ for notes, / for commands)",
             cls:         "chromadb-input",
         });
 
@@ -499,8 +537,19 @@ export class ChromaDBView extends ItemView {
             text: "Send",
         });
 
+        // Set up autocomplete handlers
+        this.setupAutocomplete(this.inputEl);
+
         this.inputEl.addEventListener("keydown", (e) => {
-            if (e.key === "Enter") {
+            // Let autocomplete handle navigation keys if visible
+            if (this.suggestionEl && !this.suggestionEl.hasClass("hidden")) {
+                if (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Enter" || e.key === "Escape" || e.key === "Tab") {
+                    return; // Already handled by setupAutocomplete
+                }
+            }
+
+            if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
                 this.sendChatMessage(messagesEl);
             }
         });
@@ -536,6 +585,21 @@ export class ChromaDBView extends ItemView {
         const query = this.inputEl.value.trim();
         if (!query) return;
 
+        // Clear input and hide suggestions
+        this.inputEl.value = "";
+        this.hideSuggestions();
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Handle slash commands
+        // ─────────────────────────────────────────────────────────────────────
+        if (query.startsWith("/")) {
+            const handled = await this.handleSlashCommand(query, messagesEl);
+            if (handled) {
+                this.mentionedNotes = [];
+                return;
+            }
+        }
+
         // Add user message
         const userMsg: ChatMessage = {
             id:        Date.now().toString(),
@@ -546,9 +610,6 @@ export class ChromaDBView extends ItemView {
         this.chatMessages.push(userMsg);
         this.renderChatMessage(messagesEl, userMsg);
 
-        // Clear input
-        this.inputEl.value = "";
-
         // Show loading
         const loadingEl = messagesEl.createEl("div", {
             cls:  "chromadb-message chromadb-message-assistant chromadb-loading",
@@ -558,7 +619,26 @@ export class ChromaDBView extends ItemView {
 
         try {
             const model = this.plugin.settings.ollamaModel || undefined;
-            const result = await this.plugin.chromaClient.synthesize(query, 5, model);
+
+            // ─────────────────────────────────────────────────────────────────
+            // Build context from mentioned notes
+            // ─────────────────────────────────────────────────────────────────
+            let contextQuery = query;
+            if (this.mentionedNotes.length > 0) {
+                const noteContents: string[] = [];
+                for (const notePath of this.mentionedNotes) {
+                    const file = this.app.vault.getAbstractFileByPath(notePath);
+                    if (file instanceof TFile) {
+                        const content = await this.app.vault.cachedRead(file);
+                        noteContents.push(`--- ${file.basename} ---\n${content.slice(0, 2000)}`);
+                    }
+                }
+                if (noteContents.length > 0) {
+                    contextQuery = `Context from mentioned notes:\n${noteContents.join("\n\n")}\n\nQuestion: ${query}`;
+                }
+            }
+
+            const result = await this.plugin.chromaClient.synthesize(contextQuery, 5, model);
 
             // Remove loading
             loadingEl.remove();
@@ -586,7 +666,316 @@ export class ChromaDBView extends ItemView {
             this.renderChatMessage(messagesEl, errorMsg);
         }
 
+        // Clear mentioned notes after sending
+        this.mentionedNotes = [];
         messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Slash Command Handling
+    // ─────────────────────────────────────────────────────────────────────────
+
+    private async handleSlashCommand(query: string, messagesEl: HTMLElement): Promise<boolean> {
+        const parts = query.slice(1).split(/\s+/);
+        const command = parts[0].toLowerCase();
+        const args = parts.slice(1).join(" ");
+
+        switch (command) {
+            case "clear":
+                this.chatMessages = [];
+                this.renderContent();
+                new Notice("Chat history cleared");
+                return true;
+
+            case "tags": {
+                const tags = await this.plugin.chromaClient.getFolderTags();
+                const tagList = tags.length > 0 ? tags.join(", ") : "No tags found";
+                const msg: ChatMessage = {
+                    id:        Date.now().toString(),
+                    role:      "assistant",
+                    content:   `Available folder tags:\n${tagList}`,
+                    timestamp: Date.now(),
+                };
+                this.chatMessages.push(msg);
+                this.renderChatMessage(messagesEl, msg);
+                return true;
+            }
+
+            case "search": {
+                if (!args) {
+                    new Notice("Usage: /search <query>");
+                    return true;
+                }
+                // Switch to search tab and perform search
+                this.activeTab = "search";
+                this.renderContent();
+                if (this.inputEl) {
+                    this.inputEl.value = args;
+                    this.performSearch();
+                }
+                return true;
+            }
+
+            case "related": {
+                // Find related notes to the current file or specified note
+                const activeFile = this.app.workspace.getActiveFile();
+                const searchQuery = args || activeFile?.basename || "";
+                if (!searchQuery) {
+                    new Notice("No note specified and no active file");
+                    return true;
+                }
+                // Use the note name as the search query
+                const userMsg: ChatMessage = {
+                    id:        Date.now().toString(),
+                    role:      "user",
+                    content:   `/related ${searchQuery}`,
+                    timestamp: Date.now(),
+                };
+                this.chatMessages.push(userMsg);
+                this.renderChatMessage(messagesEl, userMsg);
+
+                const results = await this.plugin.chromaClient.query(searchQuery, 5);
+                const relatedList = results.map((r: any) => `• ${r.metadata?.source || "Unknown"}`).join("\n");
+                const msg: ChatMessage = {
+                    id:        (Date.now() + 1).toString(),
+                    role:      "assistant",
+                    content:   `Related notes for "${searchQuery}":\n${relatedList || "No related notes found"}`,
+                    timestamp: Date.now(),
+                };
+                this.chatMessages.push(msg);
+                this.renderChatMessage(messagesEl, msg);
+                return true;
+            }
+
+            case "summarize": {
+                if (!args && this.mentionedNotes.length === 0) {
+                    new Notice("Usage: /summarize @[[note]] or /summarize <topic>");
+                    return true;
+                }
+                // Let it fall through to normal processing with the summarize prompt
+                return false;
+            }
+
+            default:
+                // Unknown command - let it be processed as a regular query
+                return false;
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Autocomplete System
+    // ─────────────────────────────────────────────────────────────────────────
+
+    private setupAutocomplete(inputEl: HTMLInputElement): void {
+        inputEl.addEventListener("input", () => this.onInputChange(inputEl));
+        inputEl.addEventListener("keydown", (e) => this.onInputKeydown(e, inputEl));
+        inputEl.addEventListener("blur", () => {
+            // Delay hiding to allow click events on suggestions
+            setTimeout(() => this.hideSuggestions(), 150);
+        });
+    }
+
+    private onInputChange(inputEl: HTMLInputElement): void {
+        const value = inputEl.value;
+        const cursorPos = inputEl.selectionStart || 0;
+
+        // Check for trigger characters
+        const beforeCursor = value.slice(0, cursorPos);
+
+        // Find the last @ or / before cursor that isn't preceded by another character
+        const atMatch = beforeCursor.match(/(^|[\s])@([^\s]*)$/);
+        const slashMatch = beforeCursor.match(/^\/([^\s]*)$/);
+
+        if (atMatch) {
+            this.triggerType = "@";
+            this.triggerStart = beforeCursor.lastIndexOf("@");
+            const searchTerm = atMatch[2].toLowerCase();
+            this.showNoteFolderSuggestions(searchTerm);
+        } else if (slashMatch) {
+            this.triggerType = "/";
+            this.triggerStart = 0;
+            const searchTerm = slashMatch[1].toLowerCase();
+            this.showCommandSuggestions(searchTerm);
+        } else {
+            this.hideSuggestions();
+        }
+    }
+
+    private onInputKeydown(e: KeyboardEvent, inputEl: HTMLInputElement): void {
+        if (!this.suggestionEl || this.suggestionEl.hasClass("hidden")) {
+            return;
+        }
+
+        switch (e.key) {
+            case "ArrowDown":
+                e.preventDefault();
+                this.selectedIndex = Math.min(this.selectedIndex + 1, this.suggestions.length - 1);
+                this.renderSuggestions();
+                break;
+
+            case "ArrowUp":
+                e.preventDefault();
+                this.selectedIndex = Math.max(this.selectedIndex - 1, 0);
+                this.renderSuggestions();
+                break;
+
+            case "Tab":
+            case "Enter":
+                if (this.suggestions.length > 0) {
+                    e.preventDefault();
+                    this.selectSuggestion(inputEl, this.suggestions[this.selectedIndex]);
+                }
+                break;
+
+            case "Escape":
+                e.preventDefault();
+                this.hideSuggestions();
+                break;
+        }
+    }
+
+    private showNoteFolderSuggestions(searchTerm: string): void {
+        const suggestions: SuggestionItem[] = [];
+        const searchLower = searchTerm.toLowerCase();
+
+        // Get all files
+        const files = this.app.vault.getFiles();
+        for (const file of files) {
+            if (file.extension === "md" || file.extension === "pdf") {
+                const name = file.basename.toLowerCase();
+                if (name.includes(searchLower) || searchTerm === "") {
+                    suggestions.push({
+                        type:        "note",
+                        label:       file.basename,
+                        value:       file.path,
+                        description: file.parent?.path || "",
+                        icon:        file.extension === "pdf" ? "file-text" : "file",
+                    });
+                }
+            }
+            if (suggestions.length >= 10) break;
+        }
+
+        // Get all folders
+        const folders = this.app.vault.getAllLoadedFiles().filter((f): f is TFolder => f instanceof TFolder);
+        for (const folder of folders) {
+            if (folder.path === "/") continue;
+            const name = folder.name.toLowerCase();
+            if (name.includes(searchLower) || searchTerm === "") {
+                suggestions.push({
+                    type:        "folder",
+                    label:       folder.name,
+                    value:       folder.path,
+                    description: "Folder",
+                    icon:        "folder",
+                });
+            }
+            if (suggestions.length >= 15) break;
+        }
+
+        this.suggestions = suggestions.slice(0, 10);
+        this.selectedIndex = 0;
+        this.renderSuggestions();
+    }
+
+    private showCommandSuggestions(searchTerm: string): void {
+        const searchLower = searchTerm.toLowerCase();
+
+        this.suggestions = this.slashCommands
+            .filter((cmd) => cmd.name.includes(searchLower) || searchTerm === "")
+            .map((cmd) => ({
+                type:        "command" as const,
+                label:       `/${cmd.name}`,
+                value:       cmd.name,
+                description: cmd.description,
+                icon:        cmd.icon,
+            }));
+
+        this.selectedIndex = 0;
+        this.renderSuggestions();
+    }
+
+    private renderSuggestions(): void {
+        if (!this.suggestionEl) return;
+
+        this.suggestionEl.empty();
+
+        if (this.suggestions.length === 0) {
+            this.hideSuggestions();
+            return;
+        }
+
+        this.suggestionEl.removeClass("hidden");
+
+        for (let i = 0; i < this.suggestions.length; i++) {
+            const suggestion = this.suggestions[i];
+            const item = this.suggestionEl.createEl("div", {
+                cls: `chromadb-suggestion-item ${i === this.selectedIndex ? "selected" : ""}`,
+            });
+
+            const iconEl = item.createEl("span", { cls: "chromadb-suggestion-icon" });
+            if (suggestion.icon) {
+                setIcon(iconEl, suggestion.icon);
+            }
+
+            const textEl = item.createEl("span", { cls: "chromadb-suggestion-text" });
+            textEl.createEl("span", { cls: "chromadb-suggestion-label", text: suggestion.label });
+            if (suggestion.description) {
+                textEl.createEl("span", { cls: "chromadb-suggestion-desc", text: suggestion.description });
+            }
+
+            item.addEventListener("mousedown", (e) => {
+                e.preventDefault();
+                if (this.inputEl) {
+                    this.selectSuggestion(this.inputEl, suggestion);
+                }
+            });
+
+            item.addEventListener("mouseenter", () => {
+                this.selectedIndex = i;
+                this.renderSuggestions();
+            });
+        }
+    }
+
+    private selectSuggestion(inputEl: HTMLInputElement, suggestion: SuggestionItem): void {
+        const value = inputEl.value;
+
+        if (suggestion.type === "command") {
+            // Replace entire input with the command
+            inputEl.value = `/${suggestion.value} `;
+        } else {
+            // Replace from trigger to cursor with the mention
+            const before = value.slice(0, this.triggerStart);
+            const after = value.slice(inputEl.selectionStart || value.length);
+
+            if (suggestion.type === "note") {
+                inputEl.value = `${before}@[[${suggestion.label}]]${after}`;
+                // Track mentioned note
+                if (!this.mentionedNotes.includes(suggestion.value)) {
+                    this.mentionedNotes.push(suggestion.value);
+                }
+            } else if (suggestion.type === "folder") {
+                inputEl.value = `${before}@{${suggestion.label}}${after}`;
+            }
+        }
+
+        this.hideSuggestions();
+        inputEl.focus();
+
+        // Move cursor to end of inserted text
+        const newPos = inputEl.value.length - (suggestion.type === "command" ? 0 : value.slice(inputEl.selectionStart || value.length).length);
+        inputEl.setSelectionRange(newPos, newPos);
+    }
+
+    private hideSuggestions(): void {
+        if (this.suggestionEl) {
+            this.suggestionEl.addClass("hidden");
+            this.suggestionEl.empty();
+        }
+        this.suggestions = [];
+        this.triggerType = null;
+        this.triggerStart = -1;
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -1171,6 +1560,87 @@ export class ChromaDBView extends ItemView {
                 margin-top: 8px;
                 padding-top: 8px;
                 border-top: 1px solid var(--background-modifier-border);
+            }
+
+            /* ───────────────────────────────────────────────────────────────────────
+               Autocomplete Suggestions
+               ─────────────────────────────────────────────────────────────────────── */
+
+            .chromadb-input-area-chat {
+                position: relative;
+            }
+
+            .chromadb-suggestions {
+                position: absolute;
+                bottom: 100%;
+                left: 12px;
+                right: 12px;
+                max-height: 200px;
+                overflow-y: auto;
+                background: var(--background-primary);
+                border: 1px solid var(--background-modifier-border);
+                border-radius: var(--radius-m);
+                box-shadow: 0 -4px 12px rgba(0, 0, 0, 0.15);
+                margin-bottom: 4px;
+                z-index: 100;
+            }
+
+            .chromadb-suggestions.hidden {
+                display: none;
+            }
+
+            .chromadb-suggestion-item {
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                padding: 8px 12px;
+                cursor: pointer;
+                transition: background 0.1s ease;
+            }
+
+            .chromadb-suggestion-item:hover,
+            .chromadb-suggestion-item.selected {
+                background: var(--background-modifier-hover);
+            }
+
+            .chromadb-suggestion-icon {
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                width: 18px;
+                height: 18px;
+                color: var(--text-muted);
+                flex-shrink: 0;
+            }
+
+            .chromadb-suggestion-icon svg {
+                width: 16px;
+                height: 16px;
+            }
+
+            .chromadb-suggestion-text {
+                display: flex;
+                flex-direction: column;
+                gap: 2px;
+                min-width: 0;
+                flex: 1;
+            }
+
+            .chromadb-suggestion-label {
+                font-size: 0.9em;
+                font-weight: 500;
+                color: var(--text-normal);
+                white-space: nowrap;
+                overflow: hidden;
+                text-overflow: ellipsis;
+            }
+
+            .chromadb-suggestion-desc {
+                font-size: 0.75em;
+                color: var(--text-muted);
+                white-space: nowrap;
+                overflow: hidden;
+                text-overflow: ellipsis;
             }
 
             /* ───────────────────────────────────────────────────────────────────────
