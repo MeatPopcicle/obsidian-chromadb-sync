@@ -59,6 +59,44 @@ export function logActivity(type: ActivityEntry["type"], message: string): void 
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Error Handling Helpers
+// ─────────────────────────────────────────────────────────────────────────────
+
+interface FormattedError {
+    isCollectionMissing: boolean;
+    message:             string;
+    suggestion?:         string;
+}
+
+function formatChromaError(error: Error): FormattedError {
+    const msg = error.message || String(error);
+
+    // Check for "collection does not exist" error
+    if (msg.includes("does not exist") || msg.includes("Collection") && msg.includes("not")) {
+        return {
+            isCollectionMissing: true,
+            message:             "No data synced yet",
+            suggestion:          "Run 'Sync entire vault' from the command palette or Sync tab to enable search.",
+        };
+    }
+
+    // Check for connection errors
+    if (msg.includes("ECONNREFUSED") || msg.includes("Failed to fetch") || msg.includes("network")) {
+        return {
+            isCollectionMissing: false,
+            message:             "Cannot connect to backend",
+            suggestion:          "Check that the backend server is running and the URL is correct in settings.",
+        };
+    }
+
+    // Generic error
+    return {
+        isCollectionMissing: false,
+        message:             msg,
+    };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // View Implementation
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -400,11 +438,20 @@ export class ChromaDBView extends ItemView {
             }
         } catch (error) {
             this.resultsEl.empty();
-            this.resultsEl.createEl("div", {
-                cls:  "chromadb-error",
-                text: `Error: ${error.message}`,
+            const formatted = formatChromaError(error);
+
+            const errorContainer = this.resultsEl.createEl("div", { cls: "chromadb-error-container" });
+            errorContainer.createEl("div", {
+                cls:  formatted.isCollectionMissing ? "chromadb-warning" : "chromadb-error",
+                text: formatted.message,
             });
-            logActivity("error", `Search failed: ${error.message}`);
+            if (formatted.suggestion) {
+                errorContainer.createEl("div", {
+                    cls:  "chromadb-suggestion",
+                    text: formatted.suggestion,
+                });
+            }
+            logActivity("error", `Search failed: ${formatted.message}`);
         }
     }
 
@@ -705,10 +752,16 @@ export class ChromaDBView extends ItemView {
         } catch (error) {
             loadingEl.remove();
 
+            const formatted = formatChromaError(error);
+            let errorContent = formatted.message;
+            if (formatted.suggestion) {
+                errorContent += `\n\n💡 ${formatted.suggestion}`;
+            }
+
             const errorMsg: ChatMessage = {
                 id:        (Date.now() + 1).toString(),
                 role:      "assistant",
-                content:   `Error: ${error.message}`,
+                content:   errorContent,
                 timestamp: Date.now(),
             };
             this.chatMessages.push(errorMsg);
@@ -846,7 +899,12 @@ export class ChromaDBView extends ItemView {
                         this.renderChatMessage(messagesEl, msg);
                     } catch (error) {
                         loadingEl.remove();
-                        new Notice(`Error: ${error.message}`);
+                        const formatted = formatChromaError(error);
+                        let errorContent = formatted.message;
+                        if (formatted.suggestion) {
+                            errorContent += ` - ${formatted.suggestion}`;
+                        }
+                        new Notice(errorContent);
                     }
 
                     this.mentionedNotes = [];
@@ -1576,6 +1634,26 @@ export class ChromaDBView extends ItemView {
                 color: var(--text-error);
                 padding: 12px;
                 font-size: 0.85em;
+            }
+
+            .chromadb-error-container {
+                padding: 16px;
+                background: var(--background-secondary);
+                border-radius: var(--radius-m);
+                border-left: 3px solid var(--text-warning);
+            }
+
+            .chromadb-warning {
+                color: var(--text-warning);
+                font-weight: 500;
+                font-size: 0.9em;
+                margin-bottom: 8px;
+            }
+
+            .chromadb-suggestion {
+                color: var(--text-muted);
+                font-size: 0.85em;
+                line-height: 1.4;
             }
 
             /* ───────────────────────────────────────────────────────────────────────
