@@ -11,6 +11,7 @@ from typing import Optional
 
 import pdfplumber
 import openpyxl
+import docx
 
 
 # ───────────────────────────────────────────────────────────────────────────────
@@ -523,5 +524,139 @@ def chunk_xlsx_rows(
             row_start=current_row_start,
             row_end=current_row_end
         ))
+
+    return chunks
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# DOCX Ingestion
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@dataclass
+class DocxParagraph:
+    """Represents a paragraph from a DOCX file."""
+    text:       str
+    style_name: str    # e.g., "Heading 1", "Normal", "List Paragraph"
+    is_heading: bool
+
+
+@dataclass
+class DocxChunk:
+    """Represents a chunk from a DOCX file."""
+    text:         str
+    heading_path: str   # e.g., "Introduction > Overview"
+
+
+def extract_docx_paragraphs(docx_bytes: bytes) -> list[DocxParagraph]:
+    """Extract paragraphs from a DOCX file.
+
+    Args:
+        docx_bytes: Raw bytes of the DOCX file
+
+    Returns:
+        List of DocxParagraph objects
+    """
+    paragraphs = []
+
+    document = docx.Document(io.BytesIO(docx_bytes))
+
+    for para in document.paragraphs:
+        text = para.text.strip()
+        if not text:
+            continue
+
+        style_name = para.style.name if para.style else "Normal"
+        is_heading = style_name.startswith("Heading")
+
+        paragraphs.append(DocxParagraph(
+            text=text,
+            style_name=style_name,
+            is_heading=is_heading
+        ))
+
+    return paragraphs
+
+
+def chunk_docx_paragraphs(
+    paragraphs:     list[DocxParagraph],
+    chunk_size:     int = 1500,
+    chunk_overlap:  int = 200
+) -> list[DocxChunk]:
+    """Chunk DOCX paragraphs, preserving heading context.
+
+    Args:
+        paragraphs:    List of DocxParagraph objects
+        chunk_size:    Target chunk size in characters
+        chunk_overlap: Character overlap between chunks
+
+    Returns:
+        List of DocxChunk objects
+    """
+    if not paragraphs:
+        return []
+
+    chunks = []
+    current_texts = []
+    current_size = 0
+    heading_stack = []  # Track heading hierarchy
+
+    def get_heading_path() -> str:
+        return " > ".join(heading_stack) if heading_stack else ""
+
+    def flush_chunk():
+        nonlocal current_texts, current_size
+        if current_texts:
+            chunks.append(DocxChunk(
+                text="\n\n".join(current_texts),
+                heading_path=get_heading_path()
+            ))
+            current_texts = []
+            current_size = 0
+
+    for para in paragraphs:
+        # ─────────────────────────────────────────────────────────────────
+        # Handle headings - update heading stack
+        # ─────────────────────────────────────────────────────────────────
+        if para.is_heading:
+            # Flush current chunk before new heading
+            flush_chunk()
+
+            # Parse heading level (e.g., "Heading 1" -> 1)
+            try:
+                level = int(para.style_name.split()[-1])
+            except (ValueError, IndexError):
+                level = 1
+
+            # Adjust heading stack to current level
+            while len(heading_stack) >= level:
+                heading_stack.pop()
+            heading_stack.append(para.text)
+
+            # Add heading as start of new chunk
+            current_texts.append(para.text)
+            current_size = len(para.text)
+            continue
+
+        # ─────────────────────────────────────────────────────────────────
+        # Regular paragraph - check chunk size
+        # ─────────────────────────────────────────────────────────────────
+        para_len = len(para.text)
+
+        if current_size + para_len + 2 > chunk_size and current_texts:
+            # Would exceed limit - flush and start new chunk
+            flush_chunk()
+
+            # Add overlap from previous content if available
+            if chunks:
+                overlap = get_overlap_text(chunks[-1].text, chunk_overlap)
+                if overlap:
+                    current_texts.append(overlap)
+                    current_size = len(overlap)
+
+        current_texts.append(para.text)
+        current_size += para_len + 2  # +2 for paragraph separator
+
+    # Don't forget the last chunk
+    flush_chunk()
 
     return chunks

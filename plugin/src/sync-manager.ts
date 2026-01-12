@@ -25,6 +25,7 @@ export interface SyncResult {
 const MARKDOWN_EXTENSIONS = ["md"];
 const PDF_EXTENSIONS      = ["pdf"];
 const XLSX_EXTENSIONS     = ["xlsx"];
+const DOCX_EXTENSIONS     = ["docx"];
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Folder Tag Utilities
@@ -90,8 +91,13 @@ function isXlsxFile(path: string): boolean {
     return XLSX_EXTENSIONS.includes(ext);
 }
 
+function isDocxFile(path: string): boolean {
+    const ext = path.split(".").pop()?.toLowerCase() || "";
+    return DOCX_EXTENSIONS.includes(ext);
+}
+
 function isSupportedFile(path: string): boolean {
-    return isMarkdownFile(path) || isPdfFile(path) || isXlsxFile(path);
+    return isMarkdownFile(path) || isPdfFile(path) || isXlsxFile(path) || isDocxFile(path);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -309,6 +315,8 @@ export class SyncManager {
             return await this.syncPdfFile(file);
         } else if (isXlsxFile(file.path)) {
             return await this.syncXlsxFile(file);
+        } else if (isDocxFile(file.path)) {
+            return await this.syncDocxFile(file);
         }
 
         this.log("Unsupported file type", { path: file.path });
@@ -366,6 +374,24 @@ export class SyncManager {
         );
 
         this.log("XLSX synced", { path: file.path, chunks: result.chunks, skipped: result.skipped, folderTags });
+        return { chunks: result.chunks, skipped: result.skipped };
+    }
+
+    private async syncDocxFile(file: TFile): Promise<{ chunks: number; skipped: boolean }> {
+        const data         = await this.app.vault.readBinary(file);
+        const folderTags   = this.getFolderTags(file.path);
+        const modifiedTime = file.stat.mtime;
+
+        const result = await this.chromaClient.syncDocx(
+            file.path,
+            data,
+            this.settings.docxChunkSize || 1500,
+            this.settings.docxChunkOverlap || 200,
+            folderTags,
+            modifiedTime
+        );
+
+        this.log("DOCX synced", { path: file.path, chunks: result.chunks, skipped: result.skipped, folderTags });
         return { chunks: result.chunks, skipped: result.skipped };
     }
 

@@ -18,7 +18,11 @@ import chromadb
 from sentence_transformers import SentenceTransformer
 
 from parser import parse_markdown, ParserOptions
-from ingestion import extract_pdf_pages, chunk_pdf_with_pages, extract_xlsx_rows, chunk_xlsx_rows
+from ingestion import (
+    extract_pdf_pages, chunk_pdf_with_pages,
+    extract_xlsx_rows, chunk_xlsx_rows,
+    extract_docx_paragraphs, chunk_docx_paragraphs
+)
 
 # ───────────────────────────────────────────────────────────────────────────────
 # Configuration
@@ -708,6 +712,141 @@ async def sync_xlsx(
 
     except Exception as e:
         logger.error(f"XLSX sync failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ───────────────────────────────────────────────────────────────────────────────
+# DOCX Sync
+# ───────────────────────────────────────────────────────────────────────────────
+
+@app.post("/sync/docx", response_model=SyncFileResponse)
+async def sync_docx(
+    collection:     str = Form(...),
+    file_path:      str = Form(...),
+    file:           UploadFile = File(...),
+    chunk_size:     int = Form(1500),
+    chunk_overlap:  int = Form(200),
+    folder_tag:     str = Form(""),    # Legacy single tag (deprecated)
+    folder_tags:    str = Form(""),    # Pipe-delimited: "|tag1|tag2|"
+):
+    """Sync a DOCX file to ChromaDB.
+
+    Paragraphs are chunked with heading context preserved.
+    """
+    logger.info(f"Syncing DOCX: {file_path} to {collection}")
+
+    try:
+        # ─────────────────────────────────────────────────────────────────
+        # Read DOCX and compute hash
+        # ─────────────────────────────────────────────────────────────────
+        docx_bytes = await file.read()
+        content_hash = compute_content_hash(docx_bytes)
+
+        # ─────────────────────────────────────────────────────────────────
+        # Get or create collection
+        # ─────────────────────────────────────────────────────────────────
+        coll = chroma_client.get_or_create_collection(
+            name=collection,
+            metadata={
+                "hnsw:space":       HNSW_SPACE,
+                "schema_version":   SCHEMA_VERSION,
+                "embedding_model":  EMBEDDING_MODEL,
+            }
+        )
+
+        # ─────────────────────────────────────────────────────────────────
+        # Check if content has changed
+        # ─────────────────────────────────────────────────────────────────
+        existing_hash = get_existing_hash(coll, file_path)
+        if existing_hash == content_hash:
+            logger.info(f"Skipping {file_path} - content unchanged")
+            existing = coll.get(where={"source": file_path}, include=[])
+            return SyncFileResponse(
+                success=True,
+                chunks=len(existing["ids"]) if existing["ids"] else 0,
+                collection=collection,
+                file_path=file_path,
+                skipped=True
+            )
+
+        # ─────────────────────────────────────────────────────────────────
+        # Extract paragraphs with heading context
+        # ─────────────────────────────────────────────────────────────────
+        paragraphs = extract_docx_paragraphs(docx_bytes)
+
+        if not paragraphs:
+            return SyncFileResponse(
+                success=True,
+                chunks=0,
+                collection=collection,
+                file_path=file_path
+            )
+
+        # ─────────────────────────────────────────────────────────────────
+        # Chunk paragraphs
+        # ─────────────────────────────────────────────────────────────────
+        docx_chunks = chunk_docx_paragraphs(paragraphs, chunk_size, chunk_overlap)
+
+        if not docx_chunks:
+            return SyncFileResponse(
+                success=True,
+                chunks=0,
+                collection=collection,
+                file_path=file_path
+            )
+
+        # ─────────────────────────────────────────────────────────────────
+        # Delete existing chunks for this file
+        # ─────────────────────────────────────────────────────────────────
+        try:
+            coll.delete(where={"source": file_path})
+        except Exception:
+            pass
+
+        # ─────────────────────────────────────────────────────────────────
+        # Generate embeddings and add chunks
+        # ─────────────────────────────────────────────────────────────────
+        documents = [c.text for c in docx_chunks]
+        embeddings = embedding_model.encode(documents).tolist()
+
+        ids = [f"{file_path}_chunk_{i}" for i in range(len(docx_chunks))]
+        metadatas = []
+
+        # Use folder_tags if provided, otherwise fall back to folder_tag
+        tags_value = folder_tags if folder_tags else folder_tag
+
+        for i, chunk in enumerate(docx_chunks):
+            metadatas.append({
+                "source":          file_path,
+                "filename":        file_path.split("/")[-1],
+                "chunk_index":     i,
+                "total_chunks":    len(docx_chunks),
+                "heading_path":    chunk.heading_path,
+                "folder_tags":     tags_value,
+                "file_type":       "docx",
+                "content_hash":    content_hash,
+                "embedding_model": EMBEDDING_MODEL,
+                "schema_version":  SCHEMA_VERSION,
+            })
+
+        coll.add(
+            ids=ids,
+            documents=documents,
+            embeddings=embeddings,
+            metadatas=metadatas
+        )
+
+        logger.info(f"Added {len(docx_chunks)} chunks for {file_path}")
+
+        return SyncFileResponse(
+            success=True,
+            chunks=len(docx_chunks),
+            collection=collection,
+            file_path=file_path
+        )
+
+    except Exception as e:
+        logger.error(f"DOCX sync failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 

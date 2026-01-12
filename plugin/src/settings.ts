@@ -37,6 +37,8 @@ export interface ChromaDBSyncSettings {
     pdfChunkOverlap:       number;
     xlsxRowsPerChunk:      number;
     xlsxMaxChunkSize:      number;
+    docxChunkSize:         number;
+    docxChunkOverlap:      number;
     statusBarClickOpensPanel: boolean;
 }
 
@@ -67,6 +69,8 @@ export const DEFAULT_SETTINGS: ChromaDBSyncSettings = {
     pdfChunkOverlap:       200,
     xlsxRowsPerChunk:      10,
     xlsxMaxChunkSize:      2000,
+    docxChunkSize:         1500,
+    docxChunkOverlap:      200,
     statusBarClickOpensPanel: true,
 };
 
@@ -588,6 +592,41 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                         const num = parseInt(value);
                         if (!isNaN(num) && num > 0) {
                             this.plugin.settings.xlsxMaxChunkSize = num;
+                            await this.plugin.saveSettings();
+                        }
+                    })
+            );
+
+        // DOCX chunking
+        processingSection.contentEl.createEl("h4", { text: "DOCX (Word)" });
+
+        new Setting(processingSection.contentEl)
+            .setName("Chunk size")
+            .setDesc("Characters per chunk for DOCX files (default: 1500)")
+            .addText((text) =>
+                text
+                    .setPlaceholder("1500")
+                    .setValue(String(this.plugin.settings.docxChunkSize))
+                    .onChange(async (value) => {
+                        const num = parseInt(value);
+                        if (!isNaN(num) && num > 0) {
+                            this.plugin.settings.docxChunkSize = num;
+                            await this.plugin.saveSettings();
+                        }
+                    })
+            );
+
+        new Setting(processingSection.contentEl)
+            .setName("Chunk overlap")
+            .setDesc("Character overlap between DOCX chunks")
+            .addText((text) =>
+                text
+                    .setPlaceholder("200")
+                    .setValue(String(this.plugin.settings.docxChunkOverlap))
+                    .onChange(async (value) => {
+                        const num = parseInt(value);
+                        if (!isNaN(num) && num >= 0) {
+                            this.plugin.settings.docxChunkOverlap = num;
                             await this.plugin.saveSettings();
                         }
                     })

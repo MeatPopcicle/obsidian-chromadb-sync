@@ -476,6 +476,121 @@ export class ChromaDBClient {
     }
 
     // ─────────────────────────────────────────────────────────────────────────
+    // DOCX Sync (via FormData)
+    // ─────────────────────────────────────────────────────────────────────────
+
+    async syncDocx(
+        filePath:      string,
+        fileData:      ArrayBuffer,
+        chunkSize:     number = 1500,
+        chunkOverlap:  number = 200,
+        folderTags?:   string,   // Pipe-delimited: "|tag1|tag2|"
+        modifiedTime?: number    // Unix timestamp in milliseconds
+    ): Promise<SyncResponse> {
+        this.log("Syncing DOCX", { filePath, folderTags });
+
+        // Build form data
+        const boundary = "----ObsidianSync" + Date.now();
+        const parts: string[] = [];
+
+        // Collection field
+        parts.push(`--${boundary}`);
+        parts.push(`Content-Disposition: form-data; name="collection"`);
+        parts.push("");
+        parts.push(this.collectionName);
+
+        // File path field
+        parts.push(`--${boundary}`);
+        parts.push(`Content-Disposition: form-data; name="file_path"`);
+        parts.push("");
+        parts.push(filePath);
+
+        // Chunk size
+        parts.push(`--${boundary}`);
+        parts.push(`Content-Disposition: form-data; name="chunk_size"`);
+        parts.push("");
+        parts.push(String(chunkSize));
+
+        // Chunk overlap
+        parts.push(`--${boundary}`);
+        parts.push(`Content-Disposition: form-data; name="chunk_overlap"`);
+        parts.push("");
+        parts.push(String(chunkOverlap));
+
+        // Folder tags (pipe-delimited)
+        parts.push(`--${boundary}`);
+        parts.push(`Content-Disposition: form-data; name="folder_tags"`);
+        parts.push("");
+        parts.push(folderTags || "");
+
+        // Modified time
+        parts.push(`--${boundary}`);
+        parts.push(`Content-Disposition: form-data; name="modified_time"`);
+        parts.push("");
+        parts.push(String(modifiedTime || Date.now()));
+
+        // Build the text portion
+        const textPart = parts.join("\r\n") + "\r\n";
+
+        // File field header
+        const fileHeader = [
+            `--${boundary}`,
+            `Content-Disposition: form-data; name="file"; filename="${filePath.split("/").pop()}"`,
+            `Content-Type: application/vnd.openxmlformats-officedocument.wordprocessingml.document`,
+            "",
+            ""
+        ].join("\r\n");
+
+        // Closing boundary
+        const closingBoundary = `\r\n--${boundary}--\r\n`;
+
+        // Combine all parts as ArrayBuffer
+        const textEncoder      = new TextEncoder();
+        const textPartBytes    = textEncoder.encode(textPart);
+        const fileHeaderBytes  = textEncoder.encode(fileHeader);
+        const closingBytes     = textEncoder.encode(closingBoundary);
+        const fileBytes        = new Uint8Array(fileData);
+
+        const totalLength = textPartBytes.length + fileHeaderBytes.length + fileBytes.length + closingBytes.length;
+        const combined    = new Uint8Array(totalLength);
+
+        let offset = 0;
+        combined.set(textPartBytes, offset);
+        offset += textPartBytes.length;
+        combined.set(fileHeaderBytes, offset);
+        offset += fileHeaderBytes.length;
+        combined.set(fileBytes, offset);
+        offset += fileBytes.length;
+        combined.set(closingBytes, offset);
+
+        const url = `${this.backendUrl}/sync/docx`;
+        const params: RequestUrlParam = {
+            url,
+            method:  "POST",
+            headers: { "Content-Type": `multipart/form-data; boundary=${boundary}` },
+            body:    combined.buffer,
+            throw:   false,
+        };
+
+        try {
+            const response = await requestUrl(params);
+
+            if (response.status !== 200) {
+                const err = response.text;
+                this.logger?.error("DOCX sync failed", { status: response.status, error: err });
+                throw new Error(`DOCX sync failed: ${err}`);
+            }
+
+            const result = response.json as SyncResponse;
+            this.log("DOCX synced", { chunks: result.chunks });
+            return result;
+        } catch (error) {
+            this.logger?.error("DOCX sync exception", { error: String(error) });
+            throw error;
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
     // Delete
     // ─────────────────────────────────────────────────────────────────────────
 
