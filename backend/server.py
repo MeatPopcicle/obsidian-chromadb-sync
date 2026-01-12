@@ -18,7 +18,7 @@ import chromadb
 from sentence_transformers import SentenceTransformer
 
 from parser import parse_markdown, ParserOptions
-from ingestion import extract_pdf_pages, chunk_pdf_with_pages
+from ingestion import extract_pdf_pages, chunk_pdf_with_pages, extract_xlsx_rows, chunk_xlsx_rows
 
 # ───────────────────────────────────────────────────────────────────────────────
 # Configuration
@@ -570,6 +570,144 @@ async def sync_pdf(
 
     except Exception as e:
         logger.error(f"PDF sync failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ───────────────────────────────────────────────────────────────────────────────
+# XLSX Sync
+# ───────────────────────────────────────────────────────────────────────────────
+
+@app.post("/sync/xlsx", response_model=SyncFileResponse)
+async def sync_xlsx(
+    collection:     str = Form(...),
+    file_path:      str = Form(...),
+    file:           UploadFile = File(...),
+    rows_per_chunk: int = Form(10),
+    max_chunk_size: int = Form(2000),
+    folder_tag:     str = Form(""),    # Legacy single tag (deprecated)
+    folder_tags:    str = Form(""),    # Pipe-delimited: "|tag1|tag2|"
+):
+    """Sync an XLSX file to ChromaDB.
+
+    Rows are chunked with header context for semantic search.
+    Each row becomes: "Header1: Value1, Header2: Value2, ..."
+    """
+    logger.info(f"Syncing XLSX: {file_path} to {collection}")
+
+    try:
+        # ─────────────────────────────────────────────────────────────────
+        # Read XLSX and compute hash
+        # ─────────────────────────────────────────────────────────────────
+        xlsx_bytes = await file.read()
+        content_hash = compute_content_hash(xlsx_bytes)
+
+        # ─────────────────────────────────────────────────────────────────
+        # Get or create collection
+        # ─────────────────────────────────────────────────────────────────
+        coll = chroma_client.get_or_create_collection(
+            name=collection,
+            metadata={
+                "hnsw:space":       HNSW_SPACE,
+                "schema_version":   SCHEMA_VERSION,
+                "embedding_model":  EMBEDDING_MODEL,
+            }
+        )
+
+        # ─────────────────────────────────────────────────────────────────
+        # Check if content has changed
+        # ─────────────────────────────────────────────────────────────────
+        existing_hash = get_existing_hash(coll, file_path)
+        if existing_hash == content_hash:
+            logger.info(f"Skipping {file_path} - content unchanged")
+            existing = coll.get(where={"source": file_path}, include=[])
+            return SyncFileResponse(
+                success=True,
+                chunks=len(existing["ids"]) if existing["ids"] else 0,
+                collection=collection,
+                file_path=file_path,
+                skipped=True
+            )
+
+        # ─────────────────────────────────────────────────────────────────
+        # Extract rows with header context
+        # ─────────────────────────────────────────────────────────────────
+        rows = extract_xlsx_rows(xlsx_bytes)
+
+        if not rows:
+            return SyncFileResponse(
+                success=True,
+                chunks=0,
+                collection=collection,
+                file_path=file_path
+            )
+
+        # ─────────────────────────────────────────────────────────────────
+        # Chunk rows
+        # ─────────────────────────────────────────────────────────────────
+        xlsx_chunks = chunk_xlsx_rows(rows, rows_per_chunk, max_chunk_size)
+
+        if not xlsx_chunks:
+            return SyncFileResponse(
+                success=True,
+                chunks=0,
+                collection=collection,
+                file_path=file_path
+            )
+
+        # ─────────────────────────────────────────────────────────────────
+        # Delete existing chunks for this file
+        # ─────────────────────────────────────────────────────────────────
+        try:
+            coll.delete(where={"source": file_path})
+        except Exception:
+            pass
+
+        # ─────────────────────────────────────────────────────────────────
+        # Generate embeddings and add chunks
+        # ─────────────────────────────────────────────────────────────────
+        documents = [c.text for c in xlsx_chunks]
+        embeddings = embedding_model.encode(documents).tolist()
+
+        ids = [f"{file_path}_chunk_{i}" for i in range(len(xlsx_chunks))]
+        metadatas = []
+
+        # Use folder_tags if provided, otherwise fall back to folder_tag
+        tags_value = folder_tags if folder_tags else folder_tag
+
+        for i, chunk in enumerate(xlsx_chunks):
+            metadatas.append({
+                "source":          file_path,
+                "filename":        file_path.split("/")[-1],
+                "chunk_index":     i,
+                "total_chunks":    len(xlsx_chunks),
+                "sheet_name":      chunk.sheet_name,
+                "row_start":       chunk.row_start,
+                "row_end":         chunk.row_end,
+                "folder_tags":     tags_value,
+                "file_type":       "xlsx",
+                "content_hash":    content_hash,
+                "embedding_model": EMBEDDING_MODEL,
+                "schema_version":  SCHEMA_VERSION,
+            })
+
+        coll.add(
+            ids=ids,
+            documents=documents,
+            embeddings=embeddings,
+            metadatas=metadatas
+        )
+
+        logger.info(f"Added {len(xlsx_chunks)} chunks for {file_path}")
+
+        return SyncFileResponse(
+            success=True,
+            chunks=len(xlsx_chunks),
+            collection=collection,
+            file_path=file_path
+        )
+
+    except Exception as e:
+        logger.error(f"XLSX sync failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # ═══════════════════════════════════════════════════════════════════════════
-# PDF Ingestion Utilities
-# Text extraction and chunking for PDF documents
+# Document Ingestion Utilities
+# Text extraction and chunking for PDF and XLSX documents
 # ═══════════════════════════════════════════════════════════════════════════
 
 import io
@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 import pdfplumber
+import openpyxl
 
 
 # ───────────────────────────────────────────────────────────────────────────────
@@ -345,5 +346,182 @@ def split_large_text(
 
     if current.strip():
         chunks.append(current.strip())
+
+    return chunks
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# XLSX Ingestion
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@dataclass
+class XlsxRow:
+    """Represents a single row from an XLSX file."""
+    sheet_name: str
+    row_num:    int      # 1-indexed row number
+    text:       str      # Row content as "Header1: Value1, Header2: Value2, ..."
+    headers:    list[str]
+    values:     list[str]
+
+
+@dataclass
+class XlsxChunk:
+    """Represents a chunk of rows from an XLSX file."""
+    text:        str
+    sheet_name:  str
+    row_start:   int  # First row in chunk (1-indexed)
+    row_end:     int  # Last row in chunk (1-indexed)
+
+
+def extract_xlsx_rows(xlsx_bytes: bytes) -> list[XlsxRow]:
+    """Extract rows from an XLSX file with header context.
+
+    Each row is converted to a text representation using column headers.
+    First row of each sheet is assumed to be headers.
+
+    Args:
+        xlsx_bytes: Raw bytes of the XLSX file
+
+    Returns:
+        List of XlsxRow objects
+    """
+    rows = []
+
+    workbook = openpyxl.load_workbook(io.BytesIO(xlsx_bytes), read_only=True, data_only=True)
+
+    for sheet_name in workbook.sheetnames:
+        sheet = workbook[sheet_name]
+        headers = []
+        first_row = True
+
+        for row_idx, row in enumerate(sheet.iter_rows(values_only=True), start=1):
+            # ─────────────────────────────────────────────────────────────
+            # Skip completely empty rows
+            # ─────────────────────────────────────────────────────────────
+            if all(cell is None or str(cell).strip() == "" for cell in row):
+                continue
+
+            # ─────────────────────────────────────────────────────────────
+            # First non-empty row is headers
+            # ─────────────────────────────────────────────────────────────
+            if first_row:
+                headers = [str(cell).strip() if cell is not None else f"Column_{i+1}"
+                          for i, cell in enumerate(row)]
+                first_row = False
+                continue
+
+            # ─────────────────────────────────────────────────────────────
+            # Convert row to text with header context
+            # ─────────────────────────────────────────────────────────────
+            values = []
+            parts = []
+
+            for i, cell in enumerate(row):
+                if cell is not None:
+                    cell_str = str(cell).strip()
+                    if cell_str:
+                        header = headers[i] if i < len(headers) else f"Column_{i+1}"
+                        parts.append(f"{header}: {cell_str}")
+                        values.append(cell_str)
+                    else:
+                        values.append("")
+                else:
+                    values.append("")
+
+            if parts:  # Only add rows with actual content
+                rows.append(XlsxRow(
+                    sheet_name=sheet_name,
+                    row_num=row_idx,
+                    text=", ".join(parts),
+                    headers=headers,
+                    values=values
+                ))
+
+    workbook.close()
+    return rows
+
+
+def chunk_xlsx_rows(
+    rows:           list[XlsxRow],
+    rows_per_chunk: int = 10,
+    max_chunk_size: int = 2000
+) -> list[XlsxChunk]:
+    """Group XLSX rows into chunks for embedding.
+
+    Args:
+        rows:           List of XlsxRow objects from extract_xlsx_rows
+        rows_per_chunk: Target number of rows per chunk
+        max_chunk_size: Maximum characters per chunk
+
+    Returns:
+        List of XlsxChunk objects
+    """
+    if not rows:
+        return []
+
+    chunks = []
+    current_texts = []
+    current_sheet = rows[0].sheet_name
+    current_row_start = rows[0].row_num
+    current_row_end = rows[0].row_num
+    current_size = 0
+
+    for row in rows:
+        row_text = row.text
+
+        # ─────────────────────────────────────────────────────────────────
+        # Sheet change forces new chunk
+        # ─────────────────────────────────────────────────────────────────
+        if row.sheet_name != current_sheet:
+            if current_texts:
+                chunks.append(XlsxChunk(
+                    text="\n".join(current_texts),
+                    sheet_name=current_sheet,
+                    row_start=current_row_start,
+                    row_end=current_row_end
+                ))
+            current_texts = [row_text]
+            current_sheet = row.sheet_name
+            current_row_start = row.row_num
+            current_row_end = row.row_num
+            current_size = len(row_text)
+            continue
+
+        # ─────────────────────────────────────────────────────────────────
+        # Check if adding this row exceeds limits
+        # ─────────────────────────────────────────────────────────────────
+        new_size = current_size + len(row_text) + 1  # +1 for newline
+        would_exceed_rows = len(current_texts) >= rows_per_chunk
+        would_exceed_size = new_size > max_chunk_size
+
+        if current_texts and (would_exceed_rows or would_exceed_size):
+            # Save current chunk
+            chunks.append(XlsxChunk(
+                text="\n".join(current_texts),
+                sheet_name=current_sheet,
+                row_start=current_row_start,
+                row_end=current_row_end
+            ))
+            # Start new chunk
+            current_texts = [row_text]
+            current_row_start = row.row_num
+            current_row_end = row.row_num
+            current_size = len(row_text)
+        else:
+            # Add to current chunk
+            current_texts.append(row_text)
+            current_row_end = row.row_num
+            current_size = new_size
+
+    # ─────────────────────────────────────────────────────────────────────
+    # Don't forget the last chunk
+    # ─────────────────────────────────────────────────────────────────────
+    if current_texts:
+        chunks.append(XlsxChunk(
+            text="\n".join(current_texts),
+            sheet_name=current_sheet,
+            row_start=current_row_start,
+            row_end=current_row_end
+        ))
 
     return chunks

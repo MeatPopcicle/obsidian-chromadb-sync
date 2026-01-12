@@ -24,6 +24,7 @@ export interface SyncResult {
 
 const MARKDOWN_EXTENSIONS = ["md"];
 const PDF_EXTENSIONS      = ["pdf"];
+const XLSX_EXTENSIONS     = ["xlsx"];
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Folder Tag Utilities
@@ -84,8 +85,13 @@ function isPdfFile(path: string): boolean {
     return PDF_EXTENSIONS.includes(ext);
 }
 
+function isXlsxFile(path: string): boolean {
+    const ext = path.split(".").pop()?.toLowerCase() || "";
+    return XLSX_EXTENSIONS.includes(ext);
+}
+
 function isSupportedFile(path: string): boolean {
-    return isMarkdownFile(path) || isPdfFile(path);
+    return isMarkdownFile(path) || isPdfFile(path) || isXlsxFile(path);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -301,6 +307,8 @@ export class SyncManager {
             return await this.syncMarkdownFile(file);
         } else if (isPdfFile(file.path)) {
             return await this.syncPdfFile(file);
+        } else if (isXlsxFile(file.path)) {
+            return await this.syncXlsxFile(file);
         }
 
         this.log("Unsupported file type", { path: file.path });
@@ -340,6 +348,24 @@ export class SyncManager {
         );
 
         this.log("PDF synced", { path: file.path, chunks: result.chunks, skipped: result.skipped, folderTags });
+        return { chunks: result.chunks, skipped: result.skipped };
+    }
+
+    private async syncXlsxFile(file: TFile): Promise<{ chunks: number; skipped: boolean }> {
+        const data         = await this.app.vault.readBinary(file);
+        const folderTags   = this.getFolderTags(file.path);
+        const modifiedTime = file.stat.mtime;
+
+        const result = await this.chromaClient.syncXlsx(
+            file.path,
+            data,
+            this.settings.xlsxRowsPerChunk || 10,
+            this.settings.xlsxMaxChunkSize || 2000,
+            folderTags,
+            modifiedTime
+        );
+
+        this.log("XLSX synced", { path: file.path, chunks: result.chunks, skipped: result.skipped, folderTags });
         return { chunks: result.chunks, skipped: result.skipped };
     }
 

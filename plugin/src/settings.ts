@@ -35,6 +35,8 @@ export interface ChromaDBSyncSettings {
     batchSyncDelayMs:      number;
     pdfChunkSize:          number;
     pdfChunkOverlap:       number;
+    xlsxRowsPerChunk:      number;
+    xlsxMaxChunkSize:      number;
     statusBarClickOpensPanel: boolean;
 }
 
@@ -63,6 +65,8 @@ export const DEFAULT_SETTINGS: ChromaDBSyncSettings = {
     batchSyncDelayMs:      2000,
     pdfChunkSize:          1000,
     pdfChunkOverlap:       200,
+    xlsxRowsPerChunk:      10,
+    xlsxMaxChunkSize:      2000,
     statusBarClickOpensPanel: true,
 };
 
@@ -549,6 +553,41 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                         const num = parseInt(value);
                         if (!isNaN(num) && num >= 0) {
                             this.plugin.settings.pdfChunkOverlap = num;
+                            await this.plugin.saveSettings();
+                        }
+                    })
+            );
+
+        // XLSX chunking
+        processingSection.contentEl.createEl("h4", { text: "XLSX (Excel)" });
+
+        new Setting(processingSection.contentEl)
+            .setName("Rows per chunk")
+            .setDesc("Number of spreadsheet rows per chunk (default: 10)")
+            .addText((text) =>
+                text
+                    .setPlaceholder("10")
+                    .setValue(String(this.plugin.settings.xlsxRowsPerChunk))
+                    .onChange(async (value) => {
+                        const num = parseInt(value);
+                        if (!isNaN(num) && num > 0) {
+                            this.plugin.settings.xlsxRowsPerChunk = num;
+                            await this.plugin.saveSettings();
+                        }
+                    })
+            );
+
+        new Setting(processingSection.contentEl)
+            .setName("Max chunk size")
+            .setDesc("Maximum characters per XLSX chunk")
+            .addText((text) =>
+                text
+                    .setPlaceholder("2000")
+                    .setValue(String(this.plugin.settings.xlsxMaxChunkSize))
+                    .onChange(async (value) => {
+                        const num = parseInt(value);
+                        if (!isNaN(num) && num > 0) {
+                            this.plugin.settings.xlsxMaxChunkSize = num;
                             await this.plugin.saveSettings();
                         }
                     })
