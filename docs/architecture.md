@@ -176,3 +176,57 @@ Enables future migrations without full rebuilds:
 - `SCHEMA_VERSION` in backend config (currently "1.0")
 - Stored in collection metadata and each chunk
 - Future changes can check version and migrate accordingly
+
+## Vector Database Alternatives
+
+The system currently uses ChromaDB, but the architecture could be adapted to other vector databases if needed.
+
+### Current Implementation: ChromaDB
+
+**Pros**:
+- Easy self-hosting (single Docker container)
+- Built-in embedding support (sentence-transformers)
+- No external API keys required
+- Simple REST API
+- Free and open source
+
+**Cons**:
+- Single-node only (no horizontal scaling)
+- Limited production features (no auth, rate limiting)
+
+### Alternative Vector Databases
+
+| Database | Type | Best For |
+|----------|------|----------|
+| **Pinecone** | Managed cloud | Production SaaS, no ops overhead |
+| **Weaviate** | Self-hosted / Cloud | GraphQL API, multi-modal |
+| **Qdrant** | Self-hosted / Cloud | High performance, Rust-based |
+| **Milvus** | Self-hosted | Large-scale, distributed |
+| **pgvector** | PostgreSQL extension | Existing Postgres infrastructure |
+| **LanceDB** | Embedded | Serverless, file-based |
+| **FAISS** | Library | Research, in-memory only |
+
+### What Would Change for Abstraction
+
+To support multiple vector databases, create a `VectorStore` interface:
+
+```python
+class VectorStore(Protocol):
+    def add_documents(self, ids, documents, embeddings, metadata) -> None: ...
+    def query(self, embedding, n_results, where_filter) -> QueryResult: ...
+    def delete(self, where_filter) -> None: ...
+    def get_or_create_collection(self, name) -> None: ...
+```
+
+**Backend changes**:
+- `server.py` - Inject `VectorStore` instead of direct ChromaDB client
+- New files: `vectorstore/chromadb.py`, `vectorstore/qdrant.py`, etc.
+- Config option to select vector store backend
+
+### What Stays the Same
+
+- **Ingestion pipeline**: Parsing, chunking, metadata extraction unchanged
+- **Plugin code**: HTTP client talks to backend API, not vector DB directly
+- **Embeddings**: Still generated server-side (sentence-transformers or Ollama)
+- **MCP server**: Uses backend API, unaware of vector store implementation
+- **Document schema**: Metadata structure remains consistent
