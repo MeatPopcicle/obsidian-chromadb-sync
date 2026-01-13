@@ -4,9 +4,10 @@
 # ═══════════════════════════════════════════════════════════════════════════
 
 import os
+import re
 import hashlib
 import logging
-from typing import Optional
+from typing import Optional, Dict, List, Tuple
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, UploadFile, File, Form
@@ -16,6 +17,7 @@ import httpx
 
 import chromadb
 from sentence_transformers import SentenceTransformer
+from rank_bm25 import BM25Okapi
 
 from parser import parse_markdown, ParserOptions
 from ingestion import (
@@ -48,6 +50,10 @@ logger = logging.getLogger(__name__)
 
 chroma_client: chromadb.HttpClient = None
 embedding_model: SentenceTransformer = None
+
+# BM25 index cache: collection_name -> (index, doc_ids, doc_count)
+# Cache is invalidated when doc_count changes
+bm25_cache: Dict[str, Tuple[BM25Okapi, List[str], int]] = {}
 
 
 @asynccontextmanager
@@ -87,6 +93,119 @@ app.add_middleware(
 
 
 # ───────────────────────────────────────────────────────────────────────────────
+# BM25 Hybrid Search Helpers
+# ───────────────────────────────────────────────────────────────────────────────
+
+def tokenize_text(text: str) -> List[str]:
+    """Simple tokenizer for BM25 - lowercase, split on non-alphanumeric."""
+    return re.findall(r'\w+', text.lower())
+
+
+def get_bm25_index(collection_name: str, folder_tag: Optional[str] = None) -> Tuple[BM25Okapi, List[str]]:
+    """
+    Get or build BM25 index for a collection.
+
+    Returns (bm25_index, doc_ids) where doc_ids[i] corresponds to corpus[i].
+    Cache is invalidated when document count changes.
+    """
+    global bm25_cache
+
+    collection = chroma_client.get_collection(collection_name)
+    current_count = collection.count()
+
+    # Build cache key including folder_tag for filtered searches
+    cache_key = f"{collection_name}:{folder_tag or 'all'}"
+
+    # Check cache validity
+    if cache_key in bm25_cache:
+        cached_index, cached_ids, cached_count = bm25_cache[cache_key]
+        if cached_count == current_count:
+            return cached_index, cached_ids
+
+    logger.info(f"Building BM25 index for {collection_name} (folder_tag={folder_tag}, docs={current_count})")
+
+    # Fetch all documents from collection
+    # ChromaDB get() with no IDs returns all documents
+    where_clause = None
+    if folder_tag:
+        where_clause = {"folder_tag": {"$eq": folder_tag.lower()}}
+
+    # Get documents in batches (ChromaDB has limits)
+    all_docs = []
+    all_ids  = []
+    batch_size = 5000
+    offset = 0
+
+    while True:
+        results = collection.get(
+            where=where_clause,
+            include=["documents"],
+            limit=batch_size,
+            offset=offset
+        )
+
+        if not results["ids"]:
+            break
+
+        all_ids.extend(results["ids"])
+        all_docs.extend(results["documents"])
+        offset += batch_size
+
+        if len(results["ids"]) < batch_size:
+            break
+
+    if not all_docs:
+        # Return empty index
+        empty_index = BM25Okapi([[]])
+        return empty_index, []
+
+    # Tokenize documents for BM25
+    tokenized_corpus = [tokenize_text(doc) for doc in all_docs]
+
+    # Build BM25 index
+    bm25_index = BM25Okapi(tokenized_corpus)
+
+    # Cache it
+    bm25_cache[cache_key] = (bm25_index, all_ids, current_count)
+
+    logger.info(f"BM25 index built: {len(all_docs)} documents indexed")
+
+    return bm25_index, all_ids
+
+
+def reciprocal_rank_fusion(
+    semantic_results: List[Tuple[str, float]],
+    bm25_results: List[Tuple[str, float]],
+    k: int = 60
+) -> List[Tuple[str, float]]:
+    """
+    Combine semantic and BM25 results using Reciprocal Rank Fusion.
+
+    Args:
+        semantic_results: List of (doc_id, distance) from semantic search
+        bm25_results: List of (doc_id, score) from BM25 search
+        k: RRF constant (default 60 is standard)
+
+    Returns:
+        List of (doc_id, rrf_score) sorted by score descending
+    """
+    rrf_scores: Dict[str, float] = {}
+
+    # Process semantic results (rank by distance ascending - lower is better)
+    for rank, (doc_id, _) in enumerate(semantic_results, start=1):
+        rrf_scores[doc_id] = rrf_scores.get(doc_id, 0) + 1.0 / (k + rank)
+
+    # Process BM25 results (already sorted by score descending - higher is better)
+    for rank, (doc_id, _) in enumerate(bm25_results, start=1):
+        rrf_scores[doc_id] = rrf_scores.get(doc_id, 0) + 1.0 / (k + rank)
+
+    # Sort by RRF score descending
+    sorted_results = sorted(rrf_scores.items(), key=lambda x: x[1], reverse=True)
+
+    return sorted_results
+
+
+# ───────────────────────────────────────────────────────────────────────────────
 # Request/Response Models
 # ───────────────────────────────────────────────────────────────────────────────
 
@@ -112,7 +231,8 @@ class QueryRequest(BaseModel):
     collection: str
     query:      str
     top_k:      int = 5
-    folder_tag: Optional[str] = None  # Filter by folder tag
+    folder_tag: Optional[str] = None   # Filter by folder tag
+    hybrid:     bool = False           # Use hybrid search (semantic + BM25)
 
 
 class QueryResult(BaseModel):
@@ -1016,38 +1136,98 @@ async def sync_docx(
 
 @app.post("/query", response_model=QueryResponse)
 async def query_collection(request: QueryRequest):
-    """Query a collection with semantic search."""
-    logger.info(f"Query: '{request.query}' in {request.collection}, folder_tag={request.folder_tag}")
+    """Query a collection with semantic search, optionally using hybrid (semantic + BM25)."""
+    logger.info(f"Query: '{request.query}' in {request.collection}, folder_tag={request.folder_tag}, hybrid={request.hybrid}")
 
     try:
         collection = chroma_client.get_collection(request.collection)
 
-        # Generate query embedding
-        query_embedding = embedding_model.encode([request.query]).tolist()
-
         # Build where clause if folder_tag filter provided
-        # ChromaDB doesn't support $contains, so we use $eq on legacy folder_tag field
-        # For new folder_tags format, we'd need client-side filtering (future enhancement)
         where_clause = None
         if request.folder_tag:
             tag = request.folder_tag.lower()
-            # Use exact match on legacy folder_tag field
             where_clause = {"folder_tag": {"$eq": tag}}
 
-        results = collection.query(
+        # ─────────────────────────────────────────────────────────────────────
+        # Step 1: Semantic search
+        # ─────────────────────────────────────────────────────────────────────
+        query_embedding = embedding_model.encode([request.query]).tolist()
+
+        # For hybrid, fetch more results to merge (2x top_k from each method)
+        n_semantic = request.top_k * 2 if request.hybrid else request.top_k
+
+        semantic_results = collection.query(
             query_embeddings=query_embedding,
-            n_results=request.top_k,
+            n_results=n_semantic,
             where=where_clause,
             include=["documents", "metadatas", "distances"]
         )
 
+        # ─────────────────────────────────────────────────────────────────────
+        # Step 2: BM25 search (if hybrid enabled)
+        # ─────────────────────────────────────────────────────────────────────
+        if request.hybrid:
+            bm25_index, bm25_doc_ids = get_bm25_index(request.collection, request.folder_tag)
+
+            if bm25_doc_ids:
+                # Tokenize query and score
+                query_tokens = tokenize_text(request.query)
+                bm25_scores = bm25_index.get_scores(query_tokens)
+
+                # Get top results from BM25
+                scored_docs = list(zip(bm25_doc_ids, bm25_scores))
+                scored_docs.sort(key=lambda x: x[1], reverse=True)
+                bm25_top = scored_docs[:n_semantic]
+
+                # Prepare semantic results for RRF
+                semantic_for_rrf = [
+                    (semantic_results["ids"][0][i], semantic_results["distances"][0][i])
+                    for i in range(len(semantic_results["ids"][0]))
+                ]
+
+                # Combine with RRF
+                fused_results = reciprocal_rank_fusion(semantic_for_rrf, bm25_top)
+
+                # Fetch full documents for top_k fused results
+                top_ids = [doc_id for doc_id, _ in fused_results[:request.top_k]]
+
+                # Get documents by ID
+                fetched = collection.get(
+                    ids=top_ids,
+                    include=["documents", "metadatas"]
+                )
+
+                # Build result map for ordering
+                result_map = {}
+                for i, doc_id in enumerate(fetched["ids"]):
+                    result_map[doc_id] = {
+                        "document": fetched["documents"][i],
+                        "metadata": fetched["metadatas"][i]
+                    }
+
+                # Build response in RRF order
+                query_results = []
+                for doc_id, rrf_score in fused_results[:request.top_k]:
+                    if doc_id in result_map:
+                        query_results.append(QueryResult(
+                            id=doc_id,
+                            document=result_map[doc_id]["document"],
+                            distance=1.0 - rrf_score,  # Convert RRF score to distance-like (lower = better)
+                            metadata=result_map[doc_id]["metadata"]
+                        ))
+
+                return QueryResponse(results=query_results)
+
+        # ─────────────────────────────────────────────────────────────────────
+        # Non-hybrid: return semantic results directly
+        # ─────────────────────────────────────────────────────────────────────
         query_results = []
-        for i in range(len(results["ids"][0])):
+        for i in range(len(semantic_results["ids"][0])):
             query_results.append(QueryResult(
-                id=results["ids"][0][i],
-                document=results["documents"][0][i],
-                distance=results["distances"][0][i],
-                metadata=results["metadatas"][0][i]
+                id=semantic_results["ids"][0][i],
+                document=semantic_results["documents"][0][i],
+                distance=semantic_results["distances"][0][i],
+                metadata=semantic_results["metadatas"][0][i]
             ))
 
         return QueryResponse(results=query_results)
@@ -1065,8 +1245,9 @@ class SynthesizeRequest(BaseModel):
     collection:   str
     query:        str
     top_k:        int = 5
-    model:        Optional[str] = None  # Override default Ollama model
-    folder_tag:   Optional[str] = None  # Filter by folder tag
+    model:        Optional[str] = None   # Override default Ollama model
+    folder_tag:   Optional[str] = None   # Filter by folder tag
+    hybrid:       bool = False           # Use hybrid search (semantic + BM25)
 
 
 class SynthesizeResponse(BaseModel):
@@ -1080,35 +1261,90 @@ class SynthesizeResponse(BaseModel):
 @app.post("/query/synthesize", response_model=SynthesizeResponse)
 async def query_synthesize(request: SynthesizeRequest):
     """Query with LLM synthesis - RAG-style answer generation."""
-    logger.info(f"Synthesize query: '{request.query}' in {request.collection}, folder_tag={request.folder_tag}")
+    logger.info(f"Synthesize query: '{request.query}' in {request.collection}, folder_tag={request.folder_tag}, hybrid={request.hybrid}")
 
     model = request.model or OLLAMA_MODEL
 
     try:
         # ─────────────────────────────────────────────────────────────────────
-        # Step 1: Get relevant chunks from ChromaDB
+        # Step 1: Get relevant chunks (hybrid or semantic-only)
         # ─────────────────────────────────────────────────────────────────────
         collection = chroma_client.get_collection(request.collection)
 
-        query_embedding = embedding_model.encode([request.query]).tolist()
-
-        # Build where clause if folder_tag filter provided
-        # ChromaDB doesn't support $contains, so we use $eq on legacy folder_tag field
-        # For new folder_tags format, we'd need client-side filtering (future enhancement)
         where_clause = None
         if request.folder_tag:
             tag = request.folder_tag.lower()
-            # Use exact match on legacy folder_tag field
             where_clause = {"folder_tag": {"$eq": tag}}
 
-        results = collection.query(
+        query_embedding = embedding_model.encode([request.query]).tolist()
+
+        # For hybrid, fetch more results to merge
+        n_fetch = request.top_k * 2 if request.hybrid else request.top_k
+
+        semantic_results = collection.query(
             query_embeddings=query_embedding,
-            n_results=request.top_k,
+            n_results=n_fetch,
             where=where_clause,
             include=["documents", "metadatas", "distances"]
         )
 
-        if not results["documents"] or not results["documents"][0]:
+        # Build final results list
+        final_docs      = []
+        final_metadatas = []
+        final_distances = []
+
+        if request.hybrid:
+            # Run BM25 and combine with RRF
+            bm25_index, bm25_doc_ids = get_bm25_index(request.collection, request.folder_tag)
+
+            if bm25_doc_ids:
+                query_tokens = tokenize_text(request.query)
+                bm25_scores = bm25_index.get_scores(query_tokens)
+
+                scored_docs = list(zip(bm25_doc_ids, bm25_scores))
+                scored_docs.sort(key=lambda x: x[1], reverse=True)
+                bm25_top = scored_docs[:n_fetch]
+
+                semantic_for_rrf = [
+                    (semantic_results["ids"][0][i], semantic_results["distances"][0][i])
+                    for i in range(len(semantic_results["ids"][0]))
+                ]
+
+                fused_results = reciprocal_rank_fusion(semantic_for_rrf, bm25_top)
+                top_ids = [doc_id for doc_id, _ in fused_results[:request.top_k]]
+
+                fetched = collection.get(
+                    ids=top_ids,
+                    include=["documents", "metadatas"]
+                )
+
+                # Build ordered results
+                result_map = {}
+                for i, doc_id in enumerate(fetched["ids"]):
+                    result_map[doc_id] = {
+                        "document": fetched["documents"][i],
+                        "metadata": fetched["metadatas"][i]
+                    }
+
+                for doc_id, rrf_score in fused_results[:request.top_k]:
+                    if doc_id in result_map:
+                        final_docs.append(result_map[doc_id]["document"])
+                        final_metadatas.append(result_map[doc_id]["metadata"])
+                        final_distances.append(1.0 - rrf_score)
+            else:
+                # Fallback to semantic-only if no BM25 docs
+                for i in range(len(semantic_results["ids"][0][:request.top_k])):
+                    final_docs.append(semantic_results["documents"][0][i])
+                    final_metadatas.append(semantic_results["metadatas"][0][i])
+                    final_distances.append(semantic_results["distances"][0][i])
+        else:
+            # Semantic-only
+            for i in range(len(semantic_results["ids"][0])):
+                final_docs.append(semantic_results["documents"][0][i])
+                final_metadatas.append(semantic_results["metadatas"][0][i])
+                final_distances.append(semantic_results["distances"][0][i])
+
+        if not final_docs:
             return SynthesizeResponse(
                 query=request.query,
                 answer="No relevant documents found in the collection.",
@@ -1123,10 +1359,10 @@ async def query_synthesize(request: SynthesizeRequest):
         context_parts = []
         sources = []
 
-        for i in range(len(results["documents"][0])):
-            doc      = results["documents"][0][i]
-            meta     = results["metadatas"][0][i]
-            distance = results["distances"][0][i]
+        for i in range(len(final_docs)):
+            doc      = final_docs[i]
+            meta     = final_metadatas[i]
+            distance = final_distances[i]
 
             source_info = {
                 "source":   meta.get("source", "unknown"),

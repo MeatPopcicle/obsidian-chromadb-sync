@@ -25,6 +25,9 @@ python-docx>=1.1.0
 # Markdown Processing
 pyyaml>=6.0
 
+# Hybrid Search (BM25)
+rank_bm25>=0.2.2
+
 # Utilities
 python-multipart>=0.0.6
 httpx>=0.26.0
