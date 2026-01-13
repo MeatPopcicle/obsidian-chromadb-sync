@@ -25,6 +25,7 @@ export interface SyncResult {
 const MARKDOWN_EXTENSIONS = ["md"];
 const PDF_EXTENSIONS      = ["pdf"];
 const XLSX_EXTENSIONS     = ["xlsx"];
+const CSV_EXTENSIONS      = ["csv"];
 const DOCX_EXTENSIONS     = ["docx"];
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -91,13 +92,18 @@ function isXlsxFile(path: string): boolean {
     return XLSX_EXTENSIONS.includes(ext);
 }
 
+function isCsvFile(path: string): boolean {
+    const ext = path.split(".").pop()?.toLowerCase() || "";
+    return CSV_EXTENSIONS.includes(ext);
+}
+
 function isDocxFile(path: string): boolean {
     const ext = path.split(".").pop()?.toLowerCase() || "";
     return DOCX_EXTENSIONS.includes(ext);
 }
 
 function isSupportedFile(path: string): boolean {
-    return isMarkdownFile(path) || isPdfFile(path) || isXlsxFile(path) || isDocxFile(path);
+    return isMarkdownFile(path) || isPdfFile(path) || isXlsxFile(path) || isCsvFile(path) || isDocxFile(path);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -315,6 +321,8 @@ export class SyncManager {
             return await this.syncPdfFile(file);
         } else if (isXlsxFile(file.path)) {
             return await this.syncXlsxFile(file);
+        } else if (isCsvFile(file.path)) {
+            return await this.syncCsvFile(file);
         } else if (isDocxFile(file.path)) {
             return await this.syncDocxFile(file);
         }
@@ -374,6 +382,24 @@ export class SyncManager {
         );
 
         this.log("XLSX synced", { path: file.path, chunks: result.chunks, skipped: result.skipped, folderTags });
+        return { chunks: result.chunks, skipped: result.skipped };
+    }
+
+    private async syncCsvFile(file: TFile): Promise<{ chunks: number; skipped: boolean }> {
+        const data         = await this.app.vault.readBinary(file);
+        const folderTags   = this.getFolderTags(file.path);
+        const modifiedTime = file.stat.mtime;
+
+        const result = await this.chromaClient.syncCsv(
+            file.path,
+            data,
+            this.settings.csvRowsPerChunk || 10,
+            this.settings.csvMaxChunkSize || 2000,
+            folderTags,
+            modifiedTime
+        );
+
+        this.log("CSV synced", { path: file.path, chunks: result.chunks, skipped: result.skipped, folderTags });
         return { chunks: result.chunks, skipped: result.skipped };
     }
 

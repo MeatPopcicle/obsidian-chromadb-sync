@@ -476,6 +476,121 @@ export class ChromaDBClient {
     }
 
     // ─────────────────────────────────────────────────────────────────────────
+    // CSV Sync (via FormData)
+    // ─────────────────────────────────────────────────────────────────────────
+
+    async syncCsv(
+        filePath:      string,
+        fileData:      ArrayBuffer,
+        rowsPerChunk:  number = 10,
+        maxChunkSize:  number = 2000,
+        folderTags?:   string,   // Pipe-delimited: "|tag1|tag2|"
+        modifiedTime?: number    // Unix timestamp in milliseconds
+    ): Promise<SyncResponse> {
+        this.log("Syncing CSV", { filePath, folderTags });
+
+        // Build form data
+        const boundary = "----ObsidianSync" + Date.now();
+        const parts: string[] = [];
+
+        // Collection field
+        parts.push(`--${boundary}`);
+        parts.push(`Content-Disposition: form-data; name="collection"`);
+        parts.push("");
+        parts.push(this.collectionName);
+
+        // File path field
+        parts.push(`--${boundary}`);
+        parts.push(`Content-Disposition: form-data; name="file_path"`);
+        parts.push("");
+        parts.push(filePath);
+
+        // Rows per chunk
+        parts.push(`--${boundary}`);
+        parts.push(`Content-Disposition: form-data; name="rows_per_chunk"`);
+        parts.push("");
+        parts.push(String(rowsPerChunk));
+
+        // Max chunk size
+        parts.push(`--${boundary}`);
+        parts.push(`Content-Disposition: form-data; name="max_chunk_size"`);
+        parts.push("");
+        parts.push(String(maxChunkSize));
+
+        // Folder tags (pipe-delimited)
+        parts.push(`--${boundary}`);
+        parts.push(`Content-Disposition: form-data; name="folder_tags"`);
+        parts.push("");
+        parts.push(folderTags || "");
+
+        // Modified time
+        parts.push(`--${boundary}`);
+        parts.push(`Content-Disposition: form-data; name="modified_time"`);
+        parts.push("");
+        parts.push(String(modifiedTime || Date.now()));
+
+        // Build the text portion
+        const textPart = parts.join("\r\n") + "\r\n";
+
+        // File field header
+        const fileHeader = [
+            `--${boundary}`,
+            `Content-Disposition: form-data; name="file"; filename="${filePath.split("/").pop()}"`,
+            `Content-Type: text/csv`,
+            "",
+            ""
+        ].join("\r\n");
+
+        // Closing boundary
+        const closingBoundary = `\r\n--${boundary}--\r\n`;
+
+        // Combine all parts as ArrayBuffer
+        const textEncoder      = new TextEncoder();
+        const textPartBytes    = textEncoder.encode(textPart);
+        const fileHeaderBytes  = textEncoder.encode(fileHeader);
+        const closingBytes     = textEncoder.encode(closingBoundary);
+        const fileBytes        = new Uint8Array(fileData);
+
+        const totalLength = textPartBytes.length + fileHeaderBytes.length + fileBytes.length + closingBytes.length;
+        const combined    = new Uint8Array(totalLength);
+
+        let offset = 0;
+        combined.set(textPartBytes, offset);
+        offset += textPartBytes.length;
+        combined.set(fileHeaderBytes, offset);
+        offset += fileHeaderBytes.length;
+        combined.set(fileBytes, offset);
+        offset += fileBytes.length;
+        combined.set(closingBytes, offset);
+
+        const url = `${this.backendUrl}/sync/csv`;
+        const params: RequestUrlParam = {
+            url,
+            method:  "POST",
+            headers: { "Content-Type": `multipart/form-data; boundary=${boundary}` },
+            body:    combined.buffer,
+            throw:   false,
+        };
+
+        try {
+            const response = await requestUrl(params);
+
+            if (response.status !== 200) {
+                const err = response.text;
+                this.logger?.error("CSV sync failed", { status: response.status, error: err });
+                throw new Error(`CSV sync failed: ${err}`);
+            }
+
+            const result = response.json as SyncResponse;
+            this.log("CSV synced", { chunks: result.chunks });
+            return result;
+        } catch (error) {
+            this.logger?.error("CSV sync exception", { error: String(error) });
+            throw error;
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
     // DOCX Sync (via FormData)
     // ─────────────────────────────────────────────────────────────────────────
 

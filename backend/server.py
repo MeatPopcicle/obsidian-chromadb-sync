@@ -21,6 +21,7 @@ from parser import parse_markdown, ParserOptions
 from ingestion import (
     extract_pdf_pages, chunk_pdf_with_pages,
     extract_xlsx_rows, chunk_xlsx_rows,
+    extract_csv_rows, chunk_csv_rows,
     extract_docx_paragraphs, chunk_docx_paragraphs
 )
 
@@ -712,6 +713,144 @@ async def sync_xlsx(
 
     except Exception as e:
         logger.error(f"XLSX sync failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ───────────────────────────────────────────────────────────────────────────────
+# CSV Sync
+# ───────────────────────────────────────────────────────────────────────────────
+
+@app.post("/sync/csv", response_model=SyncFileResponse)
+async def sync_csv(
+    collection:     str = Form(...),
+    file_path:      str = Form(...),
+    file:           UploadFile = File(...),
+    rows_per_chunk: int = Form(10),
+    max_chunk_size: int = Form(2000),
+    folder_tag:     str = Form(""),    # Legacy single tag (deprecated)
+    folder_tags:    str = Form(""),    # Pipe-delimited: "|tag1|tag2|"
+):
+    """Sync a CSV file to ChromaDB.
+
+    Rows are chunked with header context for semantic search.
+    Each row becomes: "Header1: Value1, Header2: Value2, ..."
+    Auto-detects delimiter (comma, tab, semicolon, etc.)
+    """
+    logger.info(f"Syncing CSV: {file_path} to {collection}")
+
+    try:
+        # ─────────────────────────────────────────────────────────────────
+        # Read CSV and compute hash
+        # ─────────────────────────────────────────────────────────────────
+        csv_bytes = await file.read()
+        content_hash = compute_content_hash(csv_bytes)
+
+        # ─────────────────────────────────────────────────────────────────
+        # Get or create collection
+        # ─────────────────────────────────────────────────────────────────
+        coll = chroma_client.get_or_create_collection(
+            name=collection,
+            metadata={
+                "hnsw:space":       HNSW_SPACE,
+                "schema_version":   SCHEMA_VERSION,
+                "embedding_model":  EMBEDDING_MODEL,
+            }
+        )
+
+        # ─────────────────────────────────────────────────────────────────
+        # Check if content has changed
+        # ─────────────────────────────────────────────────────────────────
+        existing_hash = get_existing_hash(coll, file_path)
+        if existing_hash == content_hash:
+            logger.info(f"Skipping {file_path} - content unchanged")
+            existing = coll.get(where={"source": file_path}, include=[])
+            return SyncFileResponse(
+                success=True,
+                chunks=len(existing["ids"]) if existing["ids"] else 0,
+                collection=collection,
+                file_path=file_path,
+                skipped=True
+            )
+
+        # ─────────────────────────────────────────────────────────────────
+        # Extract rows with header context
+        # ─────────────────────────────────────────────────────────────────
+        rows = extract_csv_rows(csv_bytes)
+
+        if not rows:
+            return SyncFileResponse(
+                success=True,
+                chunks=0,
+                collection=collection,
+                file_path=file_path
+            )
+
+        # ─────────────────────────────────────────────────────────────────
+        # Chunk rows
+        # ─────────────────────────────────────────────────────────────────
+        csv_chunks = chunk_csv_rows(rows, rows_per_chunk, max_chunk_size)
+
+        if not csv_chunks:
+            return SyncFileResponse(
+                success=True,
+                chunks=0,
+                collection=collection,
+                file_path=file_path
+            )
+
+        # ─────────────────────────────────────────────────────────────────
+        # Delete existing chunks for this file
+        # ─────────────────────────────────────────────────────────────────
+        try:
+            coll.delete(where={"source": file_path})
+        except Exception:
+            pass
+
+        # ─────────────────────────────────────────────────────────────────
+        # Generate embeddings and add chunks
+        # ─────────────────────────────────────────────────────────────────
+        documents = [c.text for c in csv_chunks]
+        embeddings = embedding_model.encode(documents).tolist()
+
+        ids = [f"{file_path}_chunk_{i}" for i in range(len(csv_chunks))]
+        metadatas = []
+
+        # Use folder_tags if provided, otherwise fall back to folder_tag
+        tags_value = folder_tags if folder_tags else folder_tag
+
+        for i, chunk in enumerate(csv_chunks):
+            metadatas.append({
+                "source":          file_path,
+                "filename":        file_path.split("/")[-1],
+                "chunk_index":     i,
+                "total_chunks":    len(csv_chunks),
+                "row_start":       chunk.row_start,
+                "row_end":         chunk.row_end,
+                "folder_tags":     tags_value,
+                "file_type":       "csv",
+                "content_hash":    content_hash,
+                "embedding_model": EMBEDDING_MODEL,
+                "schema_version":  SCHEMA_VERSION,
+            })
+
+        coll.add(
+            ids=ids,
+            documents=documents,
+            embeddings=embeddings,
+            metadatas=metadatas
+        )
+
+        logger.info(f"Added {len(csv_chunks)} chunks for {file_path}")
+
+        return SyncFileResponse(
+            success=True,
+            chunks=len(csv_chunks),
+            collection=collection,
+            file_path=file_path
+        )
+
+    except Exception as e:
+        logger.error(f"CSV sync failed: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 

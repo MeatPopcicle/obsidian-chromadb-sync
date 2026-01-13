@@ -9,6 +9,7 @@ import re
 from dataclasses import dataclass
 from typing import Optional
 
+import csv
 import pdfplumber
 import openpyxl
 import docx
@@ -521,6 +522,164 @@ def chunk_xlsx_rows(
         chunks.append(XlsxChunk(
             text="\n".join(current_texts),
             sheet_name=current_sheet,
+            row_start=current_row_start,
+            row_end=current_row_end
+        ))
+
+    return chunks
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# CSV Ingestion
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@dataclass
+class CsvRow:
+    """Represents a single row from a CSV file."""
+    row_num:  int      # 1-indexed row number
+    text:     str      # Row content as "Header1: Value1, Header2: Value2, ..."
+    headers:  list[str]
+    values:   list[str]
+
+
+@dataclass
+class CsvChunk:
+    """Represents a chunk of rows from a CSV file."""
+    text:      str
+    row_start: int  # First row in chunk (1-indexed)
+    row_end:   int  # Last row in chunk (1-indexed)
+
+
+def extract_csv_rows(csv_bytes: bytes) -> list[CsvRow]:
+    """Extract rows from a CSV file with header context.
+
+    Each row is converted to a text representation using column headers.
+    First row is assumed to be headers.
+
+    Args:
+        csv_bytes: Raw bytes of the CSV file
+
+    Returns:
+        List of CsvRow objects
+    """
+    rows = []
+
+    # Decode bytes - try UTF-8 first, fall back to latin-1
+    try:
+        content = csv_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        content = csv_bytes.decode("latin-1")
+
+    # Use csv.Sniffer to detect delimiter
+    try:
+        dialect = csv.Sniffer().sniff(content[:4096])
+    except csv.Error:
+        dialect = csv.excel  # Default to comma-separated
+
+    reader = csv.reader(io.StringIO(content), dialect)
+    headers = []
+    first_row = True
+
+    for row_idx, row in enumerate(reader, start=1):
+        # ─────────────────────────────────────────────────────────────────
+        # Skip completely empty rows
+        # ─────────────────────────────────────────────────────────────────
+        if all(cell.strip() == "" for cell in row):
+            continue
+
+        # ─────────────────────────────────────────────────────────────────
+        # First non-empty row is headers
+        # ─────────────────────────────────────────────────────────────────
+        if first_row:
+            headers = [cell.strip() if cell.strip() else f"Column_{i+1}"
+                      for i, cell in enumerate(row)]
+            first_row = False
+            continue
+
+        # ─────────────────────────────────────────────────────────────────
+        # Convert row to text with header context
+        # ─────────────────────────────────────────────────────────────────
+        values = []
+        parts = []
+
+        for i, cell in enumerate(row):
+            cell_str = cell.strip()
+            if cell_str:
+                header = headers[i] if i < len(headers) else f"Column_{i+1}"
+                parts.append(f"{header}: {cell_str}")
+                values.append(cell_str)
+            else:
+                values.append("")
+
+        if parts:  # Only add rows with actual content
+            rows.append(CsvRow(
+                row_num=row_idx,
+                text=", ".join(parts),
+                headers=headers,
+                values=values
+            ))
+
+    return rows
+
+
+def chunk_csv_rows(
+    rows:           list[CsvRow],
+    rows_per_chunk: int = 10,
+    max_chunk_size: int = 2000
+) -> list[CsvChunk]:
+    """Group CSV rows into chunks for embedding.
+
+    Args:
+        rows:           List of CsvRow objects from extract_csv_rows
+        rows_per_chunk: Target number of rows per chunk
+        max_chunk_size: Maximum characters per chunk
+
+    Returns:
+        List of CsvChunk objects
+    """
+    if not rows:
+        return []
+
+    chunks = []
+    current_texts = []
+    current_row_start = rows[0].row_num
+    current_row_end = rows[0].row_num
+    current_size = 0
+
+    for row in rows:
+        row_text = row.text
+
+        # ─────────────────────────────────────────────────────────────────
+        # Check if adding this row exceeds limits
+        # ─────────────────────────────────────────────────────────────────
+        new_size = current_size + len(row_text) + 1  # +1 for newline
+        would_exceed_rows = len(current_texts) >= rows_per_chunk
+        would_exceed_size = new_size > max_chunk_size
+
+        if current_texts and (would_exceed_rows or would_exceed_size):
+            # Save current chunk
+            chunks.append(CsvChunk(
+                text="\n".join(current_texts),
+                row_start=current_row_start,
+                row_end=current_row_end
+            ))
+            # Start new chunk
+            current_texts = [row_text]
+            current_row_start = row.row_num
+            current_row_end = row.row_num
+            current_size = len(row_text)
+        else:
+            # Add to current chunk
+            current_texts.append(row_text)
+            current_row_end = row.row_num
+            current_size = new_size
+
+    # ─────────────────────────────────────────────────────────────────────
+    # Don't forget the last chunk
+    # ─────────────────────────────────────────────────────────────────────
+    if current_texts:
+        chunks.append(CsvChunk(
+            text="\n".join(current_texts),
             row_start=current_row_start,
             row_end=current_row_end
         ))
