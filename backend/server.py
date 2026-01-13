@@ -1005,17 +1005,13 @@ async def query_collection(request: QueryRequest):
         query_embedding = embedding_model.encode([request.query]).tolist()
 
         # Build where clause if folder_tag filter provided
-        # Supports both new folder_tags (pipe-delimited) and legacy folder_tag
+        # ChromaDB doesn't support $contains, so we use $eq on legacy folder_tag field
+        # For new folder_tags format, we'd need client-side filtering (future enhancement)
         where_clause = None
         if request.folder_tag:
             tag = request.folder_tag.lower()
-            # Match "|tag|" in pipe-delimited string OR exact match on legacy field
-            where_clause = {
-                "$or": [
-                    {"folder_tags": {"$contains": f"|{tag}|"}},
-                    {"folder_tag": tag},
-                ]
-            }
+            # Use exact match on legacy folder_tag field
+            where_clause = {"folder_tag": {"$eq": tag}}
 
         results = collection.query(
             query_embeddings=query_embedding,
@@ -1076,17 +1072,13 @@ async def query_synthesize(request: SynthesizeRequest):
         query_embedding = embedding_model.encode([request.query]).tolist()
 
         # Build where clause if folder_tag filter provided
-        # Supports both new folder_tags (pipe-delimited) and legacy folder_tag
+        # ChromaDB doesn't support $contains, so we use $eq on legacy folder_tag field
+        # For new folder_tags format, we'd need client-side filtering (future enhancement)
         where_clause = None
         if request.folder_tag:
             tag = request.folder_tag.lower()
-            # Match "|tag|" in pipe-delimited string OR exact match on legacy field
-            where_clause = {
-                "$or": [
-                    {"folder_tags": {"$contains": f"|{tag}|"}},
-                    {"folder_tag": tag},
-                ]
-            }
+            # Use exact match on legacy folder_tag field
+            where_clause = {"folder_tag": {"$eq": tag}}
 
         results = collection.query(
             query_embeddings=query_embedding,
