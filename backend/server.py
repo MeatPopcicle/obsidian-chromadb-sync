@@ -300,6 +300,22 @@ def compute_content_hash(content: bytes | str) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
+def extract_first_tag(tags_value: str) -> str:
+    """Extract first tag from pipe-delimited format for legacy folder_tag field.
+
+    Input:  "|tag1|tag2|tag3|" or "tag1"
+    Output: "tag1"
+    """
+    if not tags_value:
+        return ""
+    # Handle pipe-delimited format
+    for tag in tags_value.split("|"):
+        tag = tag.strip()
+        if tag:
+            return tag.lower()
+    return ""
+
+
 def get_existing_hash(collection, file_path: str) -> Optional[str]:
     """Get the content hash of an existing file in the collection."""
     try:
@@ -410,6 +426,7 @@ async def sync_markdown(request: SyncMarkdownRequest):
                 "total_chunks":    len(parsed.chunks),
                 "header_path":     chunk.header_path,
                 "heading":         heading,  # For direct navigation
+                "folder_tag":      extract_first_tag(tags_value),  # Legacy: first tag for filtering
                 "folder_tags":     tags_value,  # Pipe-delimited: "|tag1|tag2|"
                 "outgoing_links":  ",".join(parsed.wikilinks),
                 "tags":            ",".join(parsed.tags),
@@ -550,6 +567,7 @@ async def sync_pdf(
                 "total_chunks":    len(pdf_chunks),
                 "page_start":      chunk.page_start,
                 "page_end":        chunk.page_end,
+                "folder_tag":      extract_first_tag(tags_value),  # Legacy: first tag for filtering
                 "folder_tags":     tags_value,  # Pipe-delimited: "|tag1|tag2|"
                 "file_type":       "pdf",
                 "content_hash":    content_hash,
@@ -688,6 +706,7 @@ async def sync_xlsx(
                 "sheet_name":      chunk.sheet_name,
                 "row_start":       chunk.row_start,
                 "row_end":         chunk.row_end,
+                "folder_tag":      extract_first_tag(tags_value),  # Legacy: first tag for filtering
                 "folder_tags":     tags_value,
                 "file_type":       "xlsx",
                 "content_hash":    content_hash,
@@ -826,6 +845,7 @@ async def sync_csv(
                 "total_chunks":    len(csv_chunks),
                 "row_start":       chunk.row_start,
                 "row_end":         chunk.row_end,
+                "folder_tag":      extract_first_tag(tags_value),  # Legacy: first tag for filtering
                 "folder_tags":     tags_value,
                 "file_type":       "csv",
                 "content_hash":    content_hash,
@@ -961,6 +981,7 @@ async def sync_docx(
                 "chunk_index":     i,
                 "total_chunks":    len(docx_chunks),
                 "heading_path":    chunk.heading_path,
+                "folder_tag":      extract_first_tag(tags_value),  # Legacy: first tag for filtering
                 "folder_tags":     tags_value,
                 "file_type":       "docx",
                 "content_hash":    content_hash,
