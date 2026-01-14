@@ -15,9 +15,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import httpx
 
-import chromadb
 from sentence_transformers import SentenceTransformer
 from rank_bm25 import BM25Okapi
+
+from vectorstore import create_vectorstore, VectorStore
 
 from parser import parse_markdown, ParserOptions
 from ingestion import (
@@ -31,7 +32,21 @@ from ingestion import (
 # Configuration
 # ───────────────────────────────────────────────────────────────────────────────
 
-CHROMADB_URL    = os.getenv("CHROMADB_URL", "http://localhost:8000")
+# Vector Store Configuration
+VECTORSTORE_BACKEND = os.getenv("VECTORSTORE_BACKEND", "chromadb")
+VECTORSTORE_HOST    = os.getenv("VECTORSTORE_HOST", "localhost")
+VECTORSTORE_PORT    = int(os.getenv("VECTORSTORE_PORT", "8000"))
+
+# Legacy ChromaDB URL (parsed into host/port if VECTORSTORE_HOST not set)
+CHROMADB_URL = os.getenv("CHROMADB_URL", "")
+if CHROMADB_URL and not os.getenv("VECTORSTORE_HOST"):
+    VECTORSTORE_HOST = CHROMADB_URL.replace("http://", "").replace("https://", "").split(":")[0]
+    VECTORSTORE_PORT = int(CHROMADB_URL.split(":")[-1])
+
+# Server Configuration
+SERVER_PORT     = int(os.getenv("SERVER_PORT", "8002"))
+
+# LLM Configuration
 OLLAMA_URL      = os.getenv("OLLAMA_URL", "http://localhost:11434")
 OLLAMA_MODEL    = os.getenv("OLLAMA_MODEL", "llama3.2:latest")
 LOG_LEVEL       = os.getenv("LOG_LEVEL", "INFO")
@@ -48,7 +63,7 @@ logger = logging.getLogger(__name__)
 # Global State
 # ───────────────────────────────────────────────────────────────────────────────
 
-chroma_client: chromadb.HttpClient = None
+vector_store: VectorStore = None
 embedding_model: SentenceTransformer = None
 
 # BM25 index cache: collection_name -> (index, doc_ids, doc_count)
@@ -59,12 +74,13 @@ bm25_cache: Dict[str, Tuple[BM25Okapi, List[str], int]] = {}
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Initialize connections on startup."""
-    global chroma_client, embedding_model
+    global vector_store, embedding_model
 
-    logger.info(f"Connecting to ChromaDB at {CHROMADB_URL}")
-    chroma_client = chromadb.HttpClient(
-        host=CHROMADB_URL.replace("http://", "").split(":")[0],
-        port=int(CHROMADB_URL.split(":")[-1])
+    logger.info(f"Initializing vector store: {VECTORSTORE_BACKEND} at {VECTORSTORE_HOST}:{VECTORSTORE_PORT}")
+    vector_store = create_vectorstore(
+        backend=VECTORSTORE_BACKEND,
+        host=VECTORSTORE_HOST,
+        port=VECTORSTORE_PORT
     )
 
     logger.info(f"Loading embedding model: {EMBEDDING_MODEL}")
@@ -110,8 +126,7 @@ def get_bm25_index(collection_name: str, folder_tag: Optional[str] = None) -> Tu
     """
     global bm25_cache
 
-    collection = chroma_client.get_collection(collection_name)
-    current_count = collection.count()
+    current_count = vector_store.count(collection_name)
 
     # Build cache key including folder_tag for filtered searches
     cache_key = f"{collection_name}:{folder_tag or 'all'}"
@@ -125,33 +140,33 @@ def get_bm25_index(collection_name: str, folder_tag: Optional[str] = None) -> Tu
     logger.info(f"Building BM25 index for {collection_name} (folder_tag={folder_tag}, docs={current_count})")
 
     # Fetch all documents from collection
-    # ChromaDB get() with no IDs returns all documents
     where_clause = None
     if folder_tag:
         where_clause = {"folder_tag": {"$eq": folder_tag.lower()}}
 
-    # Get documents in batches (ChromaDB has limits)
+    # Get documents in batches
     all_docs = []
     all_ids  = []
     batch_size = 5000
     offset = 0
 
     while True:
-        results = collection.get(
+        results = vector_store.get(
+            collection=collection_name,
             where=where_clause,
-            include=["documents"],
             limit=batch_size,
-            offset=offset
+            offset=offset,
+            include_docs=True
         )
 
-        if not results["ids"]:
+        if not results.ids:
             break
 
-        all_ids.extend(results["ids"])
-        all_docs.extend(results["documents"])
+        all_ids.extend(results.ids)
+        all_docs.extend(results.documents)
         offset += batch_size
 
-        if len(results["ids"]) < batch_size:
+        if len(results.ids) < batch_size:
             break
 
     if not all_docs:
@@ -273,8 +288,8 @@ class FolderTagsRequest(BaseModel):
 async def health_check():
     """Health check endpoint."""
     try:
-        chroma_client.heartbeat()
-        return {"status": "healthy", "chromadb": "connected"}
+        vector_store.heartbeat()
+        return {"status": "healthy", "vectorstore": VECTORSTORE_BACKEND, "connected": True}
     except Exception as e:
         logger.error(f"Health check failed: {e}")
         return {"status": "unhealthy", "error": str(e)}
@@ -333,14 +348,8 @@ async def list_ollama_models():
 @app.get("/collections", response_model=list[CollectionInfo])
 async def list_collections():
     """List all collections with document counts."""
-    collections = chroma_client.list_collections()
-    result = []
-    for col in collections:
-        result.append(CollectionInfo(
-            name=col.name,
-            count=col.count()
-        ))
-    return result
+    collections = vector_store.list_collections()
+    return [CollectionInfo(name=c["name"], count=c["count"]) for c in collections]
 
 
 @app.post("/collections/folder-tags")
@@ -348,21 +357,22 @@ async def get_folder_tags(request: FolderTagsRequest):
     """Get unique folder tags from a collection."""
     try:
         try:
-            collection = chroma_client.get_collection(request.collection)
+            all_docs = vector_store.get(
+                collection=request.collection,
+                limit=100000,
+                include_docs=False
+            )
         except Exception as e:
             if "does not exist" in str(e):
                 return {"tags": []}
             raise
 
-        # Get all documents with their metadata
-        all_docs = collection.get(include=["metadatas"], limit=100000)
-
-        if not all_docs["metadatas"]:
+        if not all_docs.metadatas:
             return {"tags": []}
 
         # Extract unique folder tags from both folder_tags and legacy folder_tag
         tags = set()
-        for meta in all_docs["metadatas"]:
+        for meta in all_docs.metadatas:
             # New format: pipe-delimited "|tag1|tag2|"
             folder_tags = meta.get("folder_tags", "")
             if folder_tags:
@@ -386,7 +396,7 @@ async def get_folder_tags(request: FolderTagsRequest):
 async def create_collection(name: str):
     """Create a new collection."""
     try:
-        collection = chroma_client.get_or_create_collection(
+        vector_store.get_or_create_collection(
             name=name,
             metadata={
                 "hnsw:space":       HNSW_SPACE,
@@ -394,7 +404,7 @@ async def create_collection(name: str):
                 "embedding_model":  EMBEDDING_MODEL,
             }
         )
-        return {"name": collection.name, "created": True}
+        return {"name": name, "created": True}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -403,7 +413,7 @@ async def create_collection(name: str):
 async def delete_collection(name: str):
     """Delete a collection."""
     try:
-        chroma_client.delete_collection(name)
+        vector_store.delete_collection(name)
         return {"deleted": True}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -436,16 +446,17 @@ def extract_first_tag(tags_value: str) -> str:
     return ""
 
 
-def get_existing_hash(collection, file_path: str) -> Optional[str]:
+def get_existing_hash(collection_name: str, file_path: str) -> Optional[str]:
     """Get the content hash of an existing file in the collection."""
     try:
-        results = collection.get(
+        results = vector_store.get(
+            collection=collection_name,
             where={"source": file_path},
             limit=1,
-            include=["metadatas"]
+            include_docs=False
         )
-        if results["metadatas"] and len(results["metadatas"]) > 0:
-            return results["metadatas"][0].get("content_hash")
+        if results.metadatas and len(results.metadatas) > 0:
+            return results.metadatas[0].get("content_hash")
     except Exception:
         pass
     return None
@@ -457,7 +468,7 @@ def get_existing_hash(collection, file_path: str) -> Optional[str]:
 
 @app.post("/sync/markdown", response_model=SyncFileResponse)
 async def sync_markdown(request: SyncMarkdownRequest):
-    """Sync a markdown file to ChromaDB."""
+    """Sync a markdown file to the vector store."""
     logger.info(f"Syncing markdown: {request.file_path} to {request.collection}")
 
     try:
@@ -469,7 +480,7 @@ async def sync_markdown(request: SyncMarkdownRequest):
         # ─────────────────────────────────────────────────────────────────
         # Get or create collection
         # ─────────────────────────────────────────────────────────────────
-        collection = chroma_client.get_or_create_collection(
+        vector_store.get_or_create_collection(
             name=request.collection,
             metadata={
                 "hnsw:space":       HNSW_SPACE,
@@ -481,14 +492,18 @@ async def sync_markdown(request: SyncMarkdownRequest):
         # ─────────────────────────────────────────────────────────────────
         # Check if content has changed
         # ─────────────────────────────────────────────────────────────────
-        existing_hash = get_existing_hash(collection, request.file_path)
+        existing_hash = get_existing_hash(request.collection, request.file_path)
         if existing_hash == content_hash:
             logger.info(f"Skipping {request.file_path} - content unchanged")
             # Get existing chunk count for response
-            existing = collection.get(where={"source": request.file_path}, include=[])
+            existing = vector_store.get(
+                collection=request.collection,
+                where={"source": request.file_path},
+                include_docs=False
+            )
             return SyncFileResponse(
                 success=True,
-                chunks=len(existing["ids"]) if existing["ids"] else 0,
+                chunks=len(existing.ids) if existing.ids else 0,
                 collection=request.collection,
                 file_path=request.file_path,
                 skipped=True
@@ -515,7 +530,10 @@ async def sync_markdown(request: SyncMarkdownRequest):
         # Delete existing chunks for this file
         # ─────────────────────────────────────────────────────────────────
         try:
-            collection.delete(where={"source": request.file_path})
+            vector_store.delete(
+                collection=request.collection,
+                where={"source": request.file_path}
+            )
         except Exception:
             pass  # File might not exist yet
 
@@ -561,7 +579,8 @@ async def sync_markdown(request: SyncMarkdownRequest):
                     meta[f"fm_{key}"] = value
             metadatas.append(meta)
 
-        collection.add(
+        vector_store.add(
+            collection=request.collection,
             ids=ids,
             documents=documents,
             embeddings=embeddings,
@@ -609,7 +628,7 @@ async def sync_pdf(
         # ─────────────────────────────────────────────────────────────────
         # Get or create collection
         # ─────────────────────────────────────────────────────────────────
-        coll = chroma_client.get_or_create_collection(
+        vector_store.get_or_create_collection(
             name=collection,
             metadata={
                 "hnsw:space":       HNSW_SPACE,
@@ -621,13 +640,13 @@ async def sync_pdf(
         # ─────────────────────────────────────────────────────────────────
         # Check if content has changed
         # ─────────────────────────────────────────────────────────────────
-        existing_hash = get_existing_hash(coll, file_path)
+        existing_hash = get_existing_hash(collection, file_path)
         if existing_hash == content_hash:
             logger.info(f"Skipping {file_path} - content unchanged")
-            existing = coll.get(where={"source": file_path}, include=[])
+            existing = vector_store.get(collection=collection, where={"source": file_path}, include_docs=False)
             return SyncFileResponse(
                 success=True,
-                chunks=len(existing["ids"]) if existing["ids"] else 0,
+                chunks=len(existing.ids) if existing.ids else 0,
                 collection=collection,
                 file_path=file_path,
                 skipped=True
@@ -663,7 +682,7 @@ async def sync_pdf(
         # Delete existing chunks for this file
         # ─────────────────────────────────────────────────────────────────
         try:
-            coll.delete(where={"source": file_path})
+            vector_store.delete(collection=collection, where={"source": file_path})
         except Exception:
             pass
 
@@ -695,7 +714,8 @@ async def sync_pdf(
                 "schema_version":  SCHEMA_VERSION,
             })
 
-        coll.add(
+        vector_store.add(
+            collection=collection,
             ids=ids,
             documents=documents,
             embeddings=embeddings,
@@ -747,7 +767,7 @@ async def sync_xlsx(
         # ─────────────────────────────────────────────────────────────────
         # Get or create collection
         # ─────────────────────────────────────────────────────────────────
-        coll = chroma_client.get_or_create_collection(
+        vector_store.get_or_create_collection(
             name=collection,
             metadata={
                 "hnsw:space":       HNSW_SPACE,
@@ -759,13 +779,13 @@ async def sync_xlsx(
         # ─────────────────────────────────────────────────────────────────
         # Check if content has changed
         # ─────────────────────────────────────────────────────────────────
-        existing_hash = get_existing_hash(coll, file_path)
+        existing_hash = get_existing_hash(collection, file_path)
         if existing_hash == content_hash:
             logger.info(f"Skipping {file_path} - content unchanged")
-            existing = coll.get(where={"source": file_path}, include=[])
+            existing = vector_store.get(collection=collection, where={"source": file_path}, include_docs=False)
             return SyncFileResponse(
                 success=True,
-                chunks=len(existing["ids"]) if existing["ids"] else 0,
+                chunks=len(existing.ids) if existing.ids else 0,
                 collection=collection,
                 file_path=file_path,
                 skipped=True
@@ -801,7 +821,7 @@ async def sync_xlsx(
         # Delete existing chunks for this file
         # ─────────────────────────────────────────────────────────────────
         try:
-            coll.delete(where={"source": file_path})
+            vector_store.delete(collection=collection, where={"source": file_path})
         except Exception:
             pass
 
@@ -834,7 +854,8 @@ async def sync_xlsx(
                 "schema_version":  SCHEMA_VERSION,
             })
 
-        coll.add(
+        vector_store.add(
+            collection=collection,
             ids=ids,
             documents=documents,
             embeddings=embeddings,
@@ -887,7 +908,7 @@ async def sync_csv(
         # ─────────────────────────────────────────────────────────────────
         # Get or create collection
         # ─────────────────────────────────────────────────────────────────
-        coll = chroma_client.get_or_create_collection(
+        vector_store.get_or_create_collection(
             name=collection,
             metadata={
                 "hnsw:space":       HNSW_SPACE,
@@ -899,13 +920,13 @@ async def sync_csv(
         # ─────────────────────────────────────────────────────────────────
         # Check if content has changed
         # ─────────────────────────────────────────────────────────────────
-        existing_hash = get_existing_hash(coll, file_path)
+        existing_hash = get_existing_hash(collection, file_path)
         if existing_hash == content_hash:
             logger.info(f"Skipping {file_path} - content unchanged")
-            existing = coll.get(where={"source": file_path}, include=[])
+            existing = vector_store.get(collection=collection, where={"source": file_path}, include_docs=False)
             return SyncFileResponse(
                 success=True,
-                chunks=len(existing["ids"]) if existing["ids"] else 0,
+                chunks=len(existing.ids) if existing.ids else 0,
                 collection=collection,
                 file_path=file_path,
                 skipped=True
@@ -941,7 +962,7 @@ async def sync_csv(
         # Delete existing chunks for this file
         # ─────────────────────────────────────────────────────────────────
         try:
-            coll.delete(where={"source": file_path})
+            vector_store.delete(collection=collection, where={"source": file_path})
         except Exception:
             pass
 
@@ -973,7 +994,8 @@ async def sync_csv(
                 "schema_version":  SCHEMA_VERSION,
             })
 
-        coll.add(
+        vector_store.add(
+            collection=collection,
             ids=ids,
             documents=documents,
             embeddings=embeddings,
@@ -1024,7 +1046,7 @@ async def sync_docx(
         # ─────────────────────────────────────────────────────────────────
         # Get or create collection
         # ─────────────────────────────────────────────────────────────────
-        coll = chroma_client.get_or_create_collection(
+        vector_store.get_or_create_collection(
             name=collection,
             metadata={
                 "hnsw:space":       HNSW_SPACE,
@@ -1036,13 +1058,13 @@ async def sync_docx(
         # ─────────────────────────────────────────────────────────────────
         # Check if content has changed
         # ─────────────────────────────────────────────────────────────────
-        existing_hash = get_existing_hash(coll, file_path)
+        existing_hash = get_existing_hash(collection, file_path)
         if existing_hash == content_hash:
             logger.info(f"Skipping {file_path} - content unchanged")
-            existing = coll.get(where={"source": file_path}, include=[])
+            existing = vector_store.get(collection=collection, where={"source": file_path}, include_docs=False)
             return SyncFileResponse(
                 success=True,
-                chunks=len(existing["ids"]) if existing["ids"] else 0,
+                chunks=len(existing.ids) if existing.ids else 0,
                 collection=collection,
                 file_path=file_path,
                 skipped=True
@@ -1078,7 +1100,7 @@ async def sync_docx(
         # Delete existing chunks for this file
         # ─────────────────────────────────────────────────────────────────
         try:
-            coll.delete(where={"source": file_path})
+            vector_store.delete(collection=collection, where={"source": file_path})
         except Exception:
             pass
 
@@ -1109,7 +1131,8 @@ async def sync_docx(
                 "schema_version":  SCHEMA_VERSION,
             })
 
-        coll.add(
+        vector_store.add(
+            collection=collection,
             ids=ids,
             documents=documents,
             embeddings=embeddings,
@@ -1140,7 +1163,7 @@ async def query_collection(request: QueryRequest):
     logger.info(f"Query: '{request.query}' in {request.collection}, folder_tag={request.folder_tag}, hybrid={request.hybrid}")
 
     try:
-        collection = chroma_client.get_collection(request.collection)
+        collection_name = request.collection
 
         # Build where clause if folder_tag filter provided
         where_clause = None
@@ -1151,16 +1174,16 @@ async def query_collection(request: QueryRequest):
         # ─────────────────────────────────────────────────────────────────────
         # Step 1: Semantic search
         # ─────────────────────────────────────────────────────────────────────
-        query_embedding = embedding_model.encode([request.query]).tolist()
+        query_embedding = embedding_model.encode([request.query]).tolist()[0]
 
         # For hybrid, fetch more results to merge (2x top_k from each method)
         n_semantic = request.top_k * 2 if request.hybrid else request.top_k
 
-        semantic_results = collection.query(
-            query_embeddings=query_embedding,
+        semantic_results = vector_store.query(
+            collection=collection_name,
+            query_embedding=query_embedding,
             n_results=n_semantic,
-            where=where_clause,
-            include=["documents", "metadatas", "distances"]
+            where=where_clause
         )
 
         # ─────────────────────────────────────────────────────────────────────
@@ -1179,10 +1202,9 @@ async def query_collection(request: QueryRequest):
                 scored_docs.sort(key=lambda x: x[1], reverse=True)
                 bm25_top = scored_docs[:n_semantic]
 
-                # Prepare semantic results for RRF
+                # Prepare semantic results for RRF (now List[QueryResult])
                 semantic_for_rrf = [
-                    (semantic_results["ids"][0][i], semantic_results["distances"][0][i])
-                    for i in range(len(semantic_results["ids"][0]))
+                    (r.id, r.distance) for r in semantic_results
                 ]
 
                 # Combine with RRF
@@ -1192,17 +1214,18 @@ async def query_collection(request: QueryRequest):
                 top_ids = [doc_id for doc_id, _ in fused_results[:request.top_k]]
 
                 # Get documents by ID
-                fetched = collection.get(
+                fetched = vector_store.get(
+                    collection=collection_name,
                     ids=top_ids,
-                    include=["documents", "metadatas"]
+                    include_docs=True
                 )
 
                 # Build result map for ordering
                 result_map = {}
-                for i, doc_id in enumerate(fetched["ids"]):
+                for i, doc_id in enumerate(fetched.ids):
                     result_map[doc_id] = {
-                        "document": fetched["documents"][i],
-                        "metadata": fetched["metadatas"][i]
+                        "document": fetched.documents[i],
+                        "metadata": fetched.metadatas[i]
                     }
 
                 # Build response in RRF order
@@ -1221,16 +1244,8 @@ async def query_collection(request: QueryRequest):
         # ─────────────────────────────────────────────────────────────────────
         # Non-hybrid: return semantic results directly
         # ─────────────────────────────────────────────────────────────────────
-        query_results = []
-        for i in range(len(semantic_results["ids"][0])):
-            query_results.append(QueryResult(
-                id=semantic_results["ids"][0][i],
-                document=semantic_results["documents"][0][i],
-                distance=semantic_results["distances"][0][i],
-                metadata=semantic_results["metadatas"][0][i]
-            ))
-
-        return QueryResponse(results=query_results)
+        # semantic_results is already List[QueryResult] from vector_store.query()
+        return QueryResponse(results=semantic_results)
 
     except Exception as e:
         logger.error(f"Query failed: {e}")
@@ -1269,23 +1284,23 @@ async def query_synthesize(request: SynthesizeRequest):
         # ─────────────────────────────────────────────────────────────────────
         # Step 1: Get relevant chunks (hybrid or semantic-only)
         # ─────────────────────────────────────────────────────────────────────
-        collection = chroma_client.get_collection(request.collection)
+        collection_name = request.collection
 
         where_clause = None
         if request.folder_tag:
             tag = request.folder_tag.lower()
             where_clause = {"folder_tag": {"$eq": tag}}
 
-        query_embedding = embedding_model.encode([request.query]).tolist()
+        query_embedding = embedding_model.encode([request.query]).tolist()[0]
 
         # For hybrid, fetch more results to merge
         n_fetch = request.top_k * 2 if request.hybrid else request.top_k
 
-        semantic_results = collection.query(
-            query_embeddings=query_embedding,
+        semantic_results = vector_store.query(
+            collection=collection_name,
+            query_embedding=query_embedding,
             n_results=n_fetch,
-            where=where_clause,
-            include=["documents", "metadatas", "distances"]
+            where=where_clause
         )
 
         # Build final results list
@@ -1305,25 +1320,26 @@ async def query_synthesize(request: SynthesizeRequest):
                 scored_docs.sort(key=lambda x: x[1], reverse=True)
                 bm25_top = scored_docs[:n_fetch]
 
+                # semantic_results is now List[QueryResult]
                 semantic_for_rrf = [
-                    (semantic_results["ids"][0][i], semantic_results["distances"][0][i])
-                    for i in range(len(semantic_results["ids"][0]))
+                    (r.id, r.distance) for r in semantic_results
                 ]
 
                 fused_results = reciprocal_rank_fusion(semantic_for_rrf, bm25_top)
                 top_ids = [doc_id for doc_id, _ in fused_results[:request.top_k]]
 
-                fetched = collection.get(
+                fetched = vector_store.get(
+                    collection=collection_name,
                     ids=top_ids,
-                    include=["documents", "metadatas"]
+                    include_docs=True
                 )
 
                 # Build ordered results
                 result_map = {}
-                for i, doc_id in enumerate(fetched["ids"]):
+                for i, doc_id in enumerate(fetched.ids):
                     result_map[doc_id] = {
-                        "document": fetched["documents"][i],
-                        "metadata": fetched["metadatas"][i]
+                        "document": fetched.documents[i],
+                        "metadata": fetched.metadatas[i]
                     }
 
                 for doc_id, rrf_score in fused_results[:request.top_k]:
@@ -1333,16 +1349,16 @@ async def query_synthesize(request: SynthesizeRequest):
                         final_distances.append(1.0 - rrf_score)
             else:
                 # Fallback to semantic-only if no BM25 docs
-                for i in range(len(semantic_results["ids"][0][:request.top_k])):
-                    final_docs.append(semantic_results["documents"][0][i])
-                    final_metadatas.append(semantic_results["metadatas"][0][i])
-                    final_distances.append(semantic_results["distances"][0][i])
+                for r in semantic_results[:request.top_k]:
+                    final_docs.append(r.document)
+                    final_metadatas.append(r.metadata)
+                    final_distances.append(r.distance)
         else:
-            # Semantic-only
-            for i in range(len(semantic_results["ids"][0])):
-                final_docs.append(semantic_results["documents"][0][i])
-                final_metadatas.append(semantic_results["metadatas"][0][i])
-                final_distances.append(semantic_results["distances"][0][i])
+            # Semantic-only - results already in List[QueryResult] format
+            for r in semantic_results:
+                final_docs.append(r.document)
+                final_metadatas.append(r.metadata)
+                final_distances.append(r.distance)
 
         if not final_docs:
             return SynthesizeResponse(
@@ -1459,20 +1475,19 @@ async def get_outgoing_links(collection: str, file_path: str):
     logger.info(f"Graph outgoing: {file_path} in {collection}")
 
     try:
-        coll = chroma_client.get_collection(collection)
-
         # Get the file's metadata to find its outgoing links
-        results = coll.get(
+        results = vector_store.get(
+            collection=collection,
             where={"source": file_path},
             limit=1,
-            include=["metadatas"]
+            include_docs=False
         )
 
-        if not results["metadatas"]:
+        if not results.metadatas:
             return GraphResponse(source=file_path, nodes=[])
 
         # Parse outgoing links from metadata
-        outgoing_links_str = results["metadatas"][0].get("outgoing_links", "")
+        outgoing_links_str = results.metadatas[0].get("outgoing_links", "")
         if not outgoing_links_str:
             return GraphResponse(source=file_path, nodes=[])
 
@@ -1482,7 +1497,8 @@ async def get_outgoing_links(collection: str, file_path: str):
         nodes = []
         for target in link_targets:
             # Wikilinks might be just filename or path - search for matches
-            target_results = coll.get(
+            target_results = vector_store.get(
+                collection=collection,
                 where={"$or": [
                     {"source": {"$eq": target}},
                     {"source": {"$eq": f"{target}.md"}},
@@ -1490,13 +1506,13 @@ async def get_outgoing_links(collection: str, file_path: str):
                     {"filename": {"$eq": f"{target}.md"}},
                 ]},
                 limit=100,
-                include=["metadatas"]
+                include_docs=False
             )
 
-            if target_results["metadatas"]:
+            if target_results.metadatas:
                 # Group by source file
                 sources = {}
-                for meta in target_results["metadatas"]:
+                for meta in target_results.metadatas:
                     src = meta.get("source", "")
                     if src:
                         sources[src] = sources.get(src, 0) + 1
@@ -1521,23 +1537,22 @@ async def get_incoming_links(collection: str, file_path: str):
     logger.info(f"Graph incoming: {file_path} in {collection}")
 
     try:
-        coll = chroma_client.get_collection(collection)
-
         # Extract filename without extension for matching wikilinks
         filename = file_path.split("/")[-1]
         filename_no_ext = filename.rsplit(".", 1)[0] if "." in filename else filename
 
         # Search for documents that have this file in their outgoing_links
         # ChromaDB doesn't support LIKE, so we get all and filter
-        all_docs = coll.get(
-            include=["metadatas"],
+        all_docs = vector_store.get(
+            collection=collection,
+            include_docs=False,
             limit=10000  # Reasonable limit
         )
 
         nodes = []
         sources_seen = set()
 
-        for meta in all_docs["metadatas"]:
+        for meta in all_docs.metadatas:
             outgoing = meta.get("outgoing_links", "")
             source = meta.get("source", "")
 
@@ -1571,21 +1586,20 @@ async def get_related_documents(collection: str, file_path: str, limit: int = 10
     logger.info(f"Graph related: {file_path} in {collection}")
 
     try:
-        coll = chroma_client.get_collection(collection)
-
         # Get linked sources directly (simpler approach)
         linked_sources = set()
 
         # Outgoing links
         logger.info("Getting outgoing links")
         try:
-            out_results = coll.get(
+            out_results = vector_store.get(
+                collection=collection,
                 where={"source": file_path},
                 limit=1,
-                include=["metadatas"]
+                include_docs=False
             )
-            if out_results and "metadatas" in out_results:
-                out_metas = out_results["metadatas"]
+            if out_results and out_results.metadatas:
+                out_metas = out_results.metadatas
                 if out_metas and len(out_metas) > 0:
                     out_links = out_metas[0].get("outgoing_links", "")
                     if out_links:
@@ -1603,69 +1617,48 @@ async def get_related_documents(collection: str, file_path: str, limit: int = 10
         incoming_count = 0
 
         # Get the file's content for semantic search
-        logger.info("Fetching file embeddings")
+        logger.info("Fetching file content for embedding")
         try:
-            file_results = coll.get(
+            file_results = vector_store.get(
+                collection=collection,
                 where={"source": file_path},
                 limit=1,
-                include=["documents", "embeddings"]
+                include_docs=True
             )
         except Exception as get_err:
-            logger.error(f"coll.get failed: {get_err}")
+            logger.error(f"vector_store.get failed: {get_err}")
             raise
 
-        logger.info(f"Got file_results type: {type(file_results)}")
+        logger.info(f"Got file_results with {len(file_results.documents)} docs")
 
         semantic_results = []
-        try:
-            embeddings_list = file_results["embeddings"]
-        except Exception as emb_err:
-            logger.error(f"Getting embeddings failed: {emb_err}")
-            embeddings_list = None
-        logger.info(f"embeddings_list type: {type(embeddings_list)}")
 
-        # Convert to regular list if numpy array
-        if embeddings_list is not None and hasattr(embeddings_list, 'tolist'):
-            embeddings_list = embeddings_list.tolist()
-            logger.info("Converted embeddings to list")
+        # Use document text to compute embedding for similarity search
+        has_content = file_results.documents and len(file_results.documents) > 0
+        logger.info(f"has_content: {has_content}")
 
-        has_embeddings = embeddings_list is not None and len(embeddings_list) > 0
-        logger.info(f"has_embeddings: {has_embeddings}")
+        if has_content:
+            # Use first chunk's content to generate embedding
+            first_doc = file_results.documents[0]
+            query_embedding = embedding_model.encode([first_doc]).tolist()[0]
 
-        if has_embeddings:
-            # Use first chunk's embedding for similarity search
-            first_embedding = embeddings_list[0]
-            if hasattr(first_embedding, 'tolist'):
-                first_embedding = first_embedding.tolist()
-
-            sem_results = coll.query(
-                query_embeddings=[first_embedding],
-                n_results=limit + len(linked_sources) + 1,
-                include=["metadatas", "distances"]
+            sem_query_results = vector_store.query(
+                collection=collection,
+                query_embedding=query_embedding,
+                n_results=limit + len(linked_sources) + 1
             )
 
-            metadatas = sem_results.get("metadatas", [[]])
-            distances = sem_results.get("distances", [[]])
-
-            # Convert numpy arrays if needed
-            if hasattr(metadatas, 'tolist'):
-                metadatas = metadatas.tolist()
-            if hasattr(distances, 'tolist'):
-                distances = distances.tolist()
-
-            if metadatas is not None and len(metadatas) > 0 and len(metadatas[0]) > 0:
-                for i in range(len(metadatas[0])):
-                    meta = metadatas[0][i]
-                    src = meta.get("source", "")
-                    if src and src != file_path:
-                        dist = float(distances[0][i]) if (distances is not None and len(distances) > 0 and len(distances[0]) > i) else 0.0
-                        is_linked = bool(src in linked_sources)
-                        semantic_results.append({
-                            "source": src,
-                            "filename": src.split("/")[-1],
-                            "distance": dist,
-                            "linked": is_linked
-                        })
+            # sem_query_results is List[QueryResult] with id, document, distance, metadata
+            for r in sem_query_results:
+                src = r.metadata.get("source", "")
+                if src and src != file_path:
+                    is_linked = bool(src in linked_sources)
+                    semantic_results.append({
+                        "source": src,
+                        "filename": src.split("/")[-1],
+                        "distance": r.distance,
+                        "linked": is_linked
+                    })
 
         # Deduplicate
         seen = set()
@@ -1705,8 +1698,7 @@ async def delete_file(request: DeleteRequest):
     logger.info(f"Deleting {request.file_path} from {request.collection}")
 
     try:
-        collection = chroma_client.get_collection(request.collection)
-        collection.delete(where={"source": request.file_path})
+        vector_store.delete(collection=request.collection, where={"source": request.file_path})
         return {"deleted": True, "file_path": request.file_path}
     except Exception as e:
         logger.error(f"Delete failed: {e}")
@@ -1719,27 +1711,27 @@ async def delete_folder(request: DeleteFolderRequest):
     logger.info(f"Deleting folder {request.folder_path} from {request.collection}")
 
     try:
-        # Try to get the collection - if it doesn't exist, nothing to delete
+        # Try to get all docs - if collection doesn't exist, nothing to delete
         try:
-            collection = chroma_client.get_collection(request.collection)
+            all_docs = vector_store.get(
+                collection=request.collection,
+                include_docs=False,
+                limit=100000
+            )
         except Exception as e:
             if "does not exist" in str(e):
                 logger.info(f"Collection {request.collection} does not exist, nothing to delete")
                 return {"deleted": True, "folder_path": request.folder_path, "files_deleted": 0}
             raise
 
-        # ChromaDB doesn't support prefix matching, so we need to get all and filter
-        # Get all unique sources in the collection
-        all_docs = collection.get(include=["metadatas"], limit=100000)
-
-        if not all_docs["metadatas"]:
+        if not all_docs.metadatas:
             return {"deleted": True, "folder_path": request.folder_path, "files_deleted": 0}
 
         # Find all sources that start with this folder path
         folder_prefix = request.folder_path if request.folder_path.endswith("/") else request.folder_path + "/"
         sources_to_delete = set()
 
-        for meta in all_docs["metadatas"]:
+        for meta in all_docs.metadatas:
             source = meta.get("source", "")
             if source.startswith(folder_prefix):
                 sources_to_delete.add(source)
@@ -1747,7 +1739,7 @@ async def delete_folder(request: DeleteFolderRequest):
         # Delete each source's chunks
         for source in sources_to_delete:
             try:
-                collection.delete(where={"source": source})
+                vector_store.delete(collection=request.collection, where={"source": source})
             except Exception:
                 pass  # Continue with other files
 
@@ -1769,4 +1761,4 @@ async def delete_folder(request: DeleteFolderRequest):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8002)
+    uvicorn.run(app, host="0.0.0.0", port=SERVER_PORT)
