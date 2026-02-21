@@ -189,6 +189,14 @@ export class SyncManager {
     // Inclusion / Exclusion Logic
     // ─────────────────────────────────────────────────────────────────────────
 
+    /**
+     * Normalize a folder path by stripping leading and trailing slashes.
+     * Ensures consistent matching regardless of how paths are entered.
+     */
+    private normalizeFolderPath(path: string): string {
+        return path.replace(/^\/+/, "").replace(/\/+$/, "");
+    }
+
     isFileIncluded(path: string): boolean {
         if (!isSupportedFile(path)) {
             return false;
@@ -222,10 +230,12 @@ export class SyncManager {
         // ─────────────────────────────────────────────────────────────────────
         // Include folders check (whitelist)
         // ─────────────────────────────────────────────────────────────────────
+        const normalizedPath = this.normalizeFolderPath(path);
         if (this.settings.includeFolders.length > 0) {
             let inIncludedFolder = false;
             for (const folder of this.settings.includeFolders) {
-                if (path.startsWith(folder + "/") || path === folder) {
+                const normalizedFolder = this.normalizeFolderPath(folder);
+                if (normalizedPath.startsWith(normalizedFolder + "/") || normalizedPath === normalizedFolder) {
                     inIncludedFolder = true;
                     break;
                 }
@@ -239,7 +249,8 @@ export class SyncManager {
         // Exclude folders check (blacklist)
         // ─────────────────────────────────────────────────────────────────────
         for (const folder of this.settings.excludeFolders) {
-            if (path.startsWith(folder + "/") || path === folder) {
+            const normalizedFolder = this.normalizeFolderPath(folder);
+            if (normalizedPath.startsWith(normalizedFolder + "/") || normalizedPath === normalizedFolder) {
                 return true;
             }
         }

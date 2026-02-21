@@ -79,6 +79,49 @@ export const DEFAULT_SETTINGS: ChromaDBSyncSettings = {
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Folder Path Helpers
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * Normalize folder path by stripping leading/trailing slashes.
+ */
+function normalizeFolderPath(path: string): string {
+    return path.replace(/^\/+/, "").replace(/\/+$/, "");
+}
+
+/**
+ * Remove redundant folder entries where a parent folder already covers child folders.
+ * Example: ["Projects/Deep", "Projects"] → ["Projects"]
+ */
+function deduplicateFolders(folders: string[]): string[] {
+    const normalized = folders.map(normalizeFolderPath).filter(f => f.length > 0);
+    return normalized.filter(folder =>
+        !normalized.some(other =>
+            other !== folder && folder.startsWith(other + "/")
+        )
+    );
+}
+
+/**
+ * Find conflicts between include and exclude folder lists.
+ * Returns folder paths that appear in both or have overlapping hierarchies.
+ */
+function findFolderConflicts(includeFolders: string[], excludeFolders: string[]): string[] {
+    const normalizedInclude = includeFolders.map(normalizeFolderPath);
+    const normalizedExclude = excludeFolders.map(normalizeFolderPath);
+
+    const conflicts: string[] = [];
+    for (const inc of normalizedInclude) {
+        for (const exc of normalizedExclude) {
+            if (inc === exc || inc.startsWith(exc + "/") || exc.startsWith(inc + "/")) {
+                conflicts.push(inc === exc ? inc : `${inc} vs ${exc}`);
+            }
+        }
+    }
+    return [...new Set(conflicts)];
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Collapsible Section Helper
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -353,7 +396,27 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
             folders:     this.plugin.settings.includeFolders,
             placeholder: "Type folder path...",
             onChange:    async (folders) => {
-                this.plugin.settings.includeFolders = folders;
+                const wasEmpty         = this.plugin.settings.includeFolders.length === 0;
+                const cleanedFolders   = deduplicateFolders(folders);
+
+                // ─────────────────────────────────────────────────────────────
+                // Mode switch warning
+                // ─────────────────────────────────────────────────────────────
+                if (wasEmpty && cleanedFolders.length > 0) {
+                    new Notice("Whitelist mode activated. Only files in included folders will sync.");
+                } else if (!wasEmpty && cleanedFolders.length === 0) {
+                    new Notice("Blacklist mode activated. All files except excluded folders will sync.");
+                }
+
+                // ─────────────────────────────────────────────────────────────
+                // Conflict detection
+                // ─────────────────────────────────────────────────────────────
+                const conflicts = findFolderConflicts(cleanedFolders, this.plugin.settings.excludeFolders);
+                if (conflicts.length > 0) {
+                    new Notice(`Warning: Conflicting folder rules: ${conflicts.join(", ")}`);
+                }
+
+                this.plugin.settings.includeFolders = cleanedFolders;
                 await this.plugin.saveSettings();
             },
         });
@@ -373,7 +436,17 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
             folders:     this.plugin.settings.excludeFolders,
             placeholder: "Type folder path...",
             onChange:    async (folders) => {
-                this.plugin.settings.excludeFolders = folders;
+                const cleanedFolders = deduplicateFolders(folders);
+
+                // ─────────────────────────────────────────────────────────────
+                // Conflict detection
+                // ─────────────────────────────────────────────────────────────
+                const conflicts = findFolderConflicts(this.plugin.settings.includeFolders, cleanedFolders);
+                if (conflicts.length > 0) {
+                    new Notice(`Warning: Conflicting folder rules: ${conflicts.join(", ")}`);
+                }
+
+                this.plugin.settings.excludeFolders = cleanedFolders;
                 await this.plugin.saveSettings();
             },
         });
