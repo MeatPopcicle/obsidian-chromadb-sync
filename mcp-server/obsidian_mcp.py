@@ -188,7 +188,7 @@ class MCPServer:
                 "top_k":      top_k
             }
             if folder_tag:
-                payload["folder_tag"] = folder_tag
+                payload["folder_tags"] = folder_tag
 
             response = self.client.post(
                 f"{BACKEND_URL}/query",
@@ -251,7 +251,7 @@ class MCPServer:
                 "top_k":      top_k
             }
             if folder_tag:
-                payload["folder_tag"] = folder_tag
+                payload["folder_tags"] = folder_tag
             if model:
                 payload["model"] = model
 

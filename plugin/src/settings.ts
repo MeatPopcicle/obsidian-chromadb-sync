@@ -4,11 +4,16 @@
 
 import { App, Notice, PluginSettingTab, Setting } from "obsidian";
 import type ChromaDBSyncPlugin from "./main";
-import { FolderListSetting, FileListSetting } from "./folder-suggest";
+import { FolderListSetting, FolderTagListSetting, FileListSetting } from "./folder-suggest";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Settings Interface
 // ─────────────────────────────────────────────────────────────────────────────
+
+export interface FolderEntry {
+    path: string;
+    tags: string[];
+}
 
 export interface ChromaDBSyncSettings {
     syncEnabled:           boolean;
@@ -20,12 +25,11 @@ export interface ChromaDBSyncSettings {
     syncIntervalMinutes:   number;
     chunkByHeaders:        boolean;
     maxChunkSize:          number;
-    includeFolders:        string[];
+    includeFolders:        FolderEntry[];
     excludeFolders:        string[];
     excludePatterns:       string[];
     includeFiles:          string[];
     excludeFiles:          string[];
-    folderTags:            Record<string, string[]>;  // Tags applied to all files in folder
     fileTags:              Record<string, string[]>;
     fileTagOverrides:      Record<string, string[]>;
     includeFrontmatter:    boolean;
@@ -59,7 +63,6 @@ export const DEFAULT_SETTINGS: ChromaDBSyncSettings = {
     excludePatterns:       [],
     includeFiles:          [],
     excludeFiles:          [],
-    folderTags:            {},
     fileTags:              {},
     fileTagOverrides:      {},
     includeFrontmatter:    true,
@@ -338,22 +341,22 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
             cls:  "setting-item-description",
         });
 
-        // Folder include
+        // Folder include (with inline tags)
         const includeFoldersSetting = new Setting(contentSection.contentEl)
             .setName("Include folders")
-            .setDesc("Only sync files in these folders. Leave empty to sync entire vault.");
+            .setDesc("Only sync files in these folders. Tags are used for filtering queries.");
 
         const includeFoldersContainer = includeFoldersSetting.settingEl.createEl("div", {
             cls: "setting-item-control-full",
         });
 
-        new FolderListSetting({
+        new FolderTagListSetting({
             app:         this.app,
             containerEl: includeFoldersContainer,
-            folders:     this.plugin.settings.includeFolders,
+            entries:     this.plugin.settings.includeFolders,
             placeholder: "Type folder path...",
-            onChange:    async (folders) => {
-                this.plugin.settings.includeFolders = folders;
+            onChange:    async (entries) => {
+                this.plugin.settings.includeFolders = entries;
                 await this.plugin.saveSettings();
             },
         });
@@ -450,22 +453,9 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
         this.sections.push(taggingSection);
 
         taggingSection.contentEl.createEl("p", {
-            text: "Customize tags for filtering queries. Tags are auto-derived from parent folder names.",
+            text: "Folder tags are configured in the Include Folders section above. File-level tags below add extra tags or override folder tags for specific files.",
             cls:  "setting-item-description",
         });
-
-        new Setting(taggingSection.contentEl)
-            .setName("Folder tags")
-            .setDesc("Tags applied to all files in a folder (and subfolders). Format: folder: tag1, tag2")
-            .addTextArea((text) =>
-                text
-                    .setPlaceholder("Projects: work, active\nArchive: archived")
-                    .setValue(this.formatFileTags(this.plugin.settings.folderTags))
-                    .onChange(async (value) => {
-                        this.plugin.settings.folderTags = this.parseFileTags(value);
-                        await this.plugin.saveSettings();
-                    })
-            );
 
         new Setting(taggingSection.contentEl)
             .setName("Additional file tags")

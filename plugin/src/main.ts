@@ -192,20 +192,23 @@ class TagEditorModal extends Modal {
 class FolderTagEditorModal extends Modal {
     private folderPath:   string;
     private settings:     ChromaDBSyncSettings;
-    private onSave:       (folderTags: Record<string, string[]>) => Promise<void>;
+    private onSave:       (includeFolders: ChromaDBSyncSettings["includeFolders"]) => Promise<void>;
     private currentTags:  string[];
 
     constructor(
         app:        App,
         folderPath: string,
         settings:   ChromaDBSyncSettings,
-        onSave:     (folderTags: Record<string, string[]>) => Promise<void>
+        onSave:     (includeFolders: ChromaDBSyncSettings["includeFolders"]) => Promise<void>
     ) {
         super(app);
-        this.folderPath   = folderPath;
-        this.settings     = settings;
-        this.onSave       = onSave;
-        this.currentTags  = [...(settings.folderTags?.[folderPath] || [])];
+        this.folderPath  = folderPath;
+        this.settings    = settings;
+        this.onSave      = onSave;
+
+        // Find existing FolderEntry tags for this path
+        const entry = settings.includeFolders.find((e) => e.path === folderPath);
+        this.currentTags = entry ? [...entry.tags] : [];
     }
 
     onOpen() {
@@ -270,15 +273,104 @@ class FolderTagEditorModal extends Modal {
     }
 
     private async saveTags(tags: string[]): Promise<void> {
-        const folderTags = { ...this.settings.folderTags };
+        const updatedFolders = this.settings.includeFolders.map((entry) => {
+            if (entry.path === this.folderPath) {
+                return { ...entry, tags };
+            }
+            return entry;
+        });
 
-        if (tags.length > 0) {
-            folderTags[this.folderPath] = tags;
-        } else {
-            delete folderTags[this.folderPath];
-        }
+        await this.onSave(updatedFolders);
+    }
 
-        await this.onSave(folderTags);
+    onClose() {
+        const { contentEl } = this;
+        contentEl.empty();
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Folder Add Modal (prompt for tags before adding)
+// ─────────────────────────────────────────────────────────────────────────────
+
+class FolderAddModal extends Modal {
+    private folderPath:   string;
+    private suggestedTag: string;
+    private onAdd:        (entry: { path: string; tags: string[] }) => Promise<void>;
+
+    constructor(
+        app:        App,
+        folderPath: string,
+        onAdd:      (entry: { path: string; tags: string[] }) => Promise<void>
+    ) {
+        super(app);
+        this.folderPath = folderPath;
+        this.onAdd      = onAdd;
+
+        // Derive a suggested tag from the folder name
+        const parts    = folderPath.split("/");
+        const lastPart = parts[parts.length - 1] || "";
+        this.suggestedTag = lastPart
+            .replace(/^([\d.]+[_\s]|_)/, "")
+            .trim()
+            .toLowerCase();
+    }
+
+    onOpen() {
+        const { contentEl } = this;
+        contentEl.empty();
+        contentEl.addClass("chromadb-tag-modal");
+
+        contentEl.createEl("h2", { text: "Add folder to sync" });
+        contentEl.createEl("p", {
+            text: this.folderPath,
+            cls:  "chromadb-tag-modal-path",
+        });
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Tag input
+        // ─────────────────────────────────────────────────────────────────────
+        const tagInputSetting = new Setting(contentEl)
+            .setName("Tags")
+            .setDesc("Enter tags separated by commas (used for filtering searches)");
+
+        const tagInput = tagInputSetting.controlEl.createEl("input", {
+            type:  "text",
+            value: this.suggestedTag,
+            cls:   "chromadb-tag-input",
+        });
+        tagInput.style.width = "100%";
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Buttons
+        // ─────────────────────────────────────────────────────────────────────
+        const buttonRow = contentEl.createEl("div", { cls: "chromadb-tag-modal-buttons" });
+
+        const addBtn    = buttonRow.createEl("button", { text: "Add with tags",    cls: "mod-cta" });
+        const skipBtn   = buttonRow.createEl("button", { text: "Add without tags" });
+        const cancelBtn = buttonRow.createEl("button", { text: "Cancel" });
+
+        addBtn.addEventListener("click", async () => {
+            const tags = tagInput.value
+                .split(",")
+                .map((t) => t.trim().toLowerCase())
+                .filter((t) => t.length > 0);
+
+            await this.onAdd({ path: this.folderPath, tags });
+            this.close();
+        });
+
+        skipBtn.addEventListener("click", async () => {
+            await this.onAdd({ path: this.folderPath, tags: [] });
+            this.close();
+        });
+
+        cancelBtn.addEventListener("click", () => {
+            this.close();
+        });
+
+        tagInput.focus();
+        tagInput.select();
     }
 
     onClose() {
@@ -639,13 +731,13 @@ export default class ChromaDBSyncPlugin extends Plugin {
             this.app.workspace.on("file-menu", (menu: Menu, file) => {
                 if (file instanceof TFolder) {
                     const folderPath = file.path;
-                    const isExplicitlyIncluded = this.settings.includeFolders.includes(folderPath);
+                    const isExplicitlyIncluded = this.settings.includeFolders.some((e) => e.path === folderPath);
                     const isExplicitlyExcluded = this.settings.excludeFolders.includes(folderPath);
                     const whitelistMode        = this.settings.includeFolders.length > 0;
 
                     // Check if folder is within sync scope (would be synced if not excluded)
                     const isInSyncScope = whitelistMode
-                        ? this.settings.includeFolders.some((f) => folderPath.startsWith(f + "/") || folderPath === f)
+                        ? this.settings.includeFolders.some((e) => folderPath.startsWith(e.path + "/") || folderPath === e.path)
                         : true;
 
                     // Check if we'll add any items
@@ -665,7 +757,7 @@ export default class ChromaDBSyncPlugin extends Plugin {
                                 .setIcon("folder-minus")
                                 .onClick(async () => {
                                     this.settings.includeFolders = this.settings.includeFolders.filter(
-                                        (f) => f !== folderPath
+                                        (e) => e.path !== folderPath
                                     );
                                     await this.saveSettings();
                                     new Notice(`Removed from sync: ${folderPath}`);
@@ -690,10 +782,15 @@ export default class ChromaDBSyncPlugin extends Plugin {
                         menu.addItem((item) => {
                             item.setTitle("Add to ChromaDB sync")
                                 .setIcon("folder-plus")
-                                .onClick(async () => {
-                                    this.settings.includeFolders.push(folderPath);
-                                    await this.saveSettings();
-                                    new Notice(`Added to sync: ${folderPath}`);
+                                .onClick(() => {
+                                    new FolderAddModal(this.app, folderPath, async (entry) => {
+                                        this.settings.includeFolders.push(entry);
+                                        await this.saveSettings();
+                                        const tagInfo = entry.tags.length > 0
+                                            ? ` (tags: ${entry.tags.join(", ")})`
+                                            : "";
+                                        new Notice(`Added to sync: ${folderPath}${tagInfo}`);
+                                    }).open();
                                 });
                         });
                     }
@@ -732,26 +829,29 @@ export default class ChromaDBSyncPlugin extends Plugin {
                     }
 
                     // ─────────────────────────────────────────────────────────
-                    // "Manage tags" - for any folder
+                    // "Manage tags" - for any folder in includeFolders
                     // ─────────────────────────────────────────────────────────
-                    const hasFolderTags = (this.settings.folderTags?.[folderPath]?.length || 0) > 0;
+                    if (isExplicitlyIncluded) {
+                        const entry = this.settings.includeFolders.find((e) => e.path === folderPath);
+                        const hasFolderTags = (entry?.tags?.length || 0) > 0;
 
-                    menu.addItem((item) => {
-                        item.setTitle(hasFolderTags ? "Edit ChromaDB tags..." : "Add ChromaDB tags...")
-                            .setIcon("tag")
-                            .onClick(() => {
-                                new FolderTagEditorModal(
-                                    this.app,
-                                    folderPath,
-                                    this.settings,
-                                    async (folderTags) => {
-                                        this.settings.folderTags = folderTags;
-                                        await this.saveSettings();
-                                        new Notice("Folder tags updated");
-                                    }
-                                ).open();
-                            });
-                    });
+                        menu.addItem((item) => {
+                            item.setTitle(hasFolderTags ? "Edit ChromaDB tags..." : "Add ChromaDB tags...")
+                                .setIcon("tag")
+                                .onClick(() => {
+                                    new FolderTagEditorModal(
+                                        this.app,
+                                        folderPath,
+                                        this.settings,
+                                        async (includeFolders) => {
+                                            this.settings.includeFolders = includeFolders;
+                                            await this.saveSettings();
+                                            new Notice("Folder tags updated");
+                                        }
+                                    ).open();
+                                });
+                        });
+                    }
 
                     if (hasItems) menu.addSeparator();
                 } else if (file instanceof TFile) {
@@ -937,7 +1037,34 @@ export default class ChromaDBSyncPlugin extends Plugin {
     }
 
     async loadSettings() {
-        this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+        const raw = await this.loadData();
+        this.settings = Object.assign({}, DEFAULT_SETTINGS, raw);
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Migration: convert old string[] includeFolders to FolderEntry[]
+        // ─────────────────────────────────────────────────────────────────────
+        if (
+            this.settings.includeFolders.length > 0 &&
+            typeof this.settings.includeFolders[0] === "string"
+        ) {
+            const oldFolders    = this.settings.includeFolders as unknown as string[];
+            const oldFolderTags = (raw?.folderTags || {}) as Record<string, string[]>;
+
+            this.settings.includeFolders = oldFolders.map((path: string) => ({
+                path,
+                tags: oldFolderTags[path] || [],
+            }));
+
+            // Remove legacy folderTags from persisted data
+            delete (this.settings as any).folderTags;
+            await this.saveData(this.settings);
+            console.log("ChromaDB: Migrated includeFolders to FolderEntry format");
+        }
+
+        // Clean up legacy folderTags if still present
+        if ((this.settings as any).folderTags !== undefined) {
+            delete (this.settings as any).folderTags;
+        }
     }
 
     async saveSettings() {
@@ -1468,8 +1595,9 @@ class DryRunModal extends Modal {
         summary.createEl("p", { text: `Files to sync: ${this.files.length}` });
 
         if (this.settings.includeFolders.length > 0) {
+            const folderPaths = this.settings.includeFolders.map(f => f.path);
             summary.createEl("p", {
-                text: `Include folders: ${this.settings.includeFolders.join(", ")}`,
+                text: `Include folders: ${folderPaths.join(", ")}`,
             });
         } else {
             summary.createEl("p", { text: "Include folders: (entire vault)" });

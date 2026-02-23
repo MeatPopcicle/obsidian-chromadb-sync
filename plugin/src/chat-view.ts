@@ -1323,7 +1323,7 @@ export class ChromaDBView extends ItemView {
         // Show cached stats immediately if available
         if (this.cachedStats) {
             this.createStatRow(dbStats, "Indexed chunks", String(this.cachedStats.chunkCount));
-            this.createStatRow(dbStats, "Folder tags", String(this.cachedStats.folderTagCount));
+            this.createStatRow(dbStats, "Tags", String(this.cachedStats.folderTagCount));
         }
 
         // Fetch fresh stats only if cache is stale (and not syncing)
@@ -1384,14 +1384,14 @@ export class ChromaDBView extends ItemView {
                 existingRows.forEach((row) => {
                     const label = row.querySelector(".chromadb-stat-label")?.textContent;
                     if (label === "Indexed chunks") hasChunks = true;
-                    if (label === "Folder tags") hasTags = true;
+                    if (label === "Tags") hasTags = true;
                 });
 
                 if (!hasChunks) {
                     this.createStatRow(dbStats, "Indexed chunks", String(chunkCount));
                 }
                 if (!hasTags) {
-                    this.createStatRow(dbStats, "Folder tags", String(tags.length));
+                    this.createStatRow(dbStats, "Tags", String(tags.length));
                 }
             }
         } catch {

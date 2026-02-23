@@ -1,0 +1,1767 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ChromaDB Sync — Settings Panel</title>
+<style>
+  /* ═══════════════════════════════════════════════════════════════════════════
+     Obsidian CSS Variable Simulation (Dark Theme)
+     ═══════════════════════════════════════════════════════════════════════════ */
+  :root {
+    --background-primary:         #1e1e1e;
+    --background-primary-alt:     #252525;
+    --background-secondary:       #262626;
+    --background-secondary-alt:   #2a2a2a;
+    --background-modifier-border: #393939;
+    --background-modifier-hover:  #333333;
+    --background-modifier-success: #1a3a2a;
+    --text-normal:                #dcddde;
+    --text-muted:                 #888888;
+    --text-faint:                 #555555;
+    --text-on-accent:             #ffffff;
+    --text-error:                 #e5484d;
+    --text-success:               #46a758;
+    --interactive-accent:         #7c5cbf;
+    --interactive-accent-hover:   #9171d1;
+    --font-monospace:             'JetBrains Mono', 'Fira Code', 'Cascadia Code', monospace;
+    --font-interface:             -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+
+    /* Custom tokens */
+    --section-radius:             10px;
+    --item-radius:                6px;
+    --pill-radius:                100px;
+    --transition-fast:            0.15s cubic-bezier(0.4, 0, 0.2, 1);
+    --transition-med:             0.25s cubic-bezier(0.4, 0, 0.2, 1);
+    --glow-accent:                rgba(124, 92, 191, 0.15);
+    --danger-color:               #c33;
+    --danger-hover:               #e5484d;
+    --warning-bg:                 rgba(229, 72, 77, 0.08);
+  }
+
+  /* ═══════════════════════════════════════════════════════════════════════════
+     Reset & Base
+     ═══════════════════════════════════════════════════════════════════════════ */
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    font-family: var(--font-interface);
+    background: var(--background-primary);
+    color: var(--text-normal);
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Simulated Obsidian settings container */
+  .settings-container {
+    max-width: 740px;
+    margin: 0 auto;
+    padding: 24px 28px 60px;
+  }
+
+  /* ═══════════════════════════════════════════════════════════════════════════
+     Header
+     ═══════════════════════════════════════════════════════════════════════════ */
+  .settings-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 20px;
+    padding-bottom: 16px;
+    border-bottom: 1px solid var(--background-modifier-border);
+  }
+
+  .settings-header h1 {
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--text-normal);
+  }
+
+  .header-actions {
+    display: flex;
+    gap: 6px;
+  }
+
+  .header-btn {
+    padding: 5px 12px;
+    font-size: 11px;
+    font-weight: 500;
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+    border: 1px solid var(--background-modifier-border);
+    border-radius: var(--item-radius);
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+    transition: all var(--transition-fast);
+  }
+
+  .header-btn:hover {
+    background: var(--background-modifier-hover);
+    color: var(--text-normal);
+    border-color: var(--text-faint);
+  }
+
+  /* ═══════════════════════════════════════════════════════════════════════════
+     Master Control
+     ═══════════════════════════════════════════════════════════════════════════ */
+  .master-control {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 16px 20px;
+    margin-bottom: 20px;
+    background: var(--background-secondary);
+    border-radius: var(--section-radius);
+    border: 1px solid var(--background-modifier-border);
+    position: relative;
+    overflow: hidden;
+  }
+
+  .master-control::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 4px;
+    background: var(--interactive-accent);
+    transition: background var(--transition-med);
+  }
+
+  .master-control.disabled::before {
+    background: var(--text-faint);
+  }
+
+  .master-left {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+
+  .status-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--text-success);
+    box-shadow: 0 0 8px rgba(70, 167, 88, 0.5);
+    transition: all var(--transition-med);
+    flex-shrink: 0;
+  }
+
+  .status-dot.disconnected {
+    background: var(--text-error);
+    box-shadow: 0 0 8px rgba(229, 72, 77, 0.4);
+  }
+
+  .status-dot.connecting {
+    background: #e5a100;
+    box-shadow: 0 0 8px rgba(229, 161, 0, 0.4);
+    animation: pulse-dot 1.5s ease-in-out infinite;
+  }
+
+  @keyframes pulse-dot {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.4; }
+  }
+
+  .master-info h3 {
+    font-size: 15px;
+    font-weight: 600;
+    margin-bottom: 1px;
+  }
+
+  .master-info p {
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  /* ─────────────────────────────────────────────────────────────────────────
+     Toggle Switch
+     ─────────────────────────────────────────────────────────────────────────*/
+  .toggle-switch {
+    position: relative;
+    width: 44px;
+    height: 24px;
+    flex-shrink: 0;
+  }
+
+  .toggle-switch input {
+    opacity: 0;
+    width: 0;
+    height: 0;
+    position: absolute;
+  }
+
+  .toggle-track {
+    position: absolute;
+    inset: 0;
+    background: var(--background-modifier-border);
+    border-radius: 12px;
+    cursor: pointer;
+    transition: background var(--transition-fast);
+  }
+
+  .toggle-track::after {
+    content: '';
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 18px;
+    height: 18px;
+    background: var(--text-muted);
+    border-radius: 50%;
+    transition: all var(--transition-fast);
+  }
+
+  .toggle-switch input:checked + .toggle-track {
+    background: var(--interactive-accent);
+  }
+
+  .toggle-switch input:checked + .toggle-track::after {
+    transform: translateX(20px);
+    background: var(--text-on-accent);
+  }
+
+  /* ═══════════════════════════════════════════════════════════════════════════
+     Collapsible Sections
+     ═══════════════════════════════════════════════════════════════════════════ */
+  .section {
+    margin-bottom: 12px;
+    border: 1px solid var(--background-modifier-border);
+    border-radius: var(--section-radius);
+    overflow: hidden;
+    transition: border-color var(--transition-fast);
+  }
+
+  .section:hover {
+    border-color: #444;
+  }
+
+  .section-header {
+    display: flex;
+    align-items: center;
+    padding: 12px 16px;
+    background: var(--background-secondary);
+    cursor: pointer;
+    user-select: none;
+    gap: 10px;
+    transition: background var(--transition-fast);
+  }
+
+  .section-header:hover {
+    background: var(--background-modifier-hover);
+  }
+
+  .section-chevron {
+    width: 16px;
+    height: 16px;
+    color: var(--text-muted);
+    transition: transform var(--transition-med);
+    flex-shrink: 0;
+  }
+
+  .section.collapsed .section-chevron {
+    transform: rotate(-90deg);
+  }
+
+  .section-title {
+    font-weight: 600;
+    font-size: 13px;
+    flex: 1;
+    letter-spacing: 0.01em;
+  }
+
+  .section-badge {
+    padding: 2px 8px;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    border-radius: var(--pill-radius);
+    background: rgba(124, 92, 191, 0.15);
+    color: var(--interactive-accent-hover);
+  }
+
+  .section-content {
+    padding: 4px 16px 16px;
+    border-top: 1px solid var(--background-modifier-border);
+    max-height: 2000px;
+    opacity: 1;
+    transition: max-height 0.35s ease, opacity 0.2s ease, padding 0.3s ease;
+    overflow: hidden;
+  }
+
+  .section.collapsed .section-content {
+    max-height: 0;
+    opacity: 0;
+    padding-top: 0;
+    padding-bottom: 0;
+    border-top-color: transparent;
+  }
+
+  /* ─────────────────────────────────────────────────────────────────────────
+     Sub-sections within content
+     ─────────────────────────────────────────────────────────────────────────*/
+  .sub-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 18px 0 10px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--background-modifier-border);
+  }
+
+  .sub-header:first-child {
+    margin-top: 12px;
+  }
+
+  .sub-header h4 {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-muted);
+  }
+
+  .sub-badge {
+    padding: 1px 6px;
+    font-size: 9px;
+    font-weight: 600;
+    border-radius: var(--pill-radius);
+    background: var(--background-modifier-border);
+    color: var(--text-muted);
+  }
+
+  .sub-description {
+    font-size: 12px;
+    color: var(--text-muted);
+    margin-bottom: 12px;
+    line-height: 1.4;
+  }
+
+  /* ═══════════════════════════════════════════════════════════════════════════
+     Setting Row (generic)
+     ═══════════════════════════════════════════════════════════════════════════ */
+  .setting-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 0;
+    border-bottom: 1px solid rgba(57, 57, 57, 0.5);
+    gap: 16px;
+  }
+
+  .setting-row:last-child {
+    border-bottom: none;
+  }
+
+  .setting-label {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .setting-label .name {
+    font-size: 13px;
+    font-weight: 500;
+  }
+
+  .setting-label .desc {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    margin-top: 1px;
+    line-height: 1.35;
+  }
+
+  .setting-control {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+
+  /* ─────────────────────────────────────────────────────────────────────────
+     Text Input
+     ─────────────────────────────────────────────────────────────────────────*/
+  .text-input {
+    padding: 6px 10px;
+    font-size: 13px;
+    font-family: var(--font-monospace);
+    background: var(--background-primary);
+    border: 1px solid var(--background-modifier-border);
+    border-radius: var(--item-radius);
+    color: var(--text-normal);
+    outline: none;
+    transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+    width: 220px;
+  }
+
+  .text-input:focus {
+    border-color: var(--interactive-accent);
+    box-shadow: 0 0 0 2px var(--glow-accent);
+  }
+
+  .text-input::placeholder {
+    color: var(--text-faint);
+  }
+
+  .text-input.url-input {
+    width: 280px;
+  }
+
+  /* Input with status dot */
+  .input-with-status {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+
+  .input-with-status .status-dot {
+    position: absolute;
+    right: 10px;
+    width: 8px;
+    height: 8px;
+  }
+
+  .input-with-status .text-input {
+    padding-right: 28px;
+  }
+
+  /* ─────────────────────────────────────────────────────────────────────────
+     Number Input
+     ─────────────────────────────────────────────────────────────────────────*/
+  .number-input-group {
+    display: flex;
+    align-items: center;
+    border: 1px solid var(--background-modifier-border);
+    border-radius: var(--item-radius);
+    overflow: hidden;
+    background: var(--background-primary);
+  }
+
+  .number-input-group input {
+    width: 56px;
+    padding: 6px 4px;
+    text-align: center;
+    font-size: 13px;
+    font-family: var(--font-monospace);
+    background: transparent;
+    border: none;
+    color: var(--text-normal);
+    outline: none;
+    -moz-appearance: textfield;
+  }
+
+  .number-input-group input::-webkit-inner-spin-button,
+  .number-input-group input::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+  }
+
+  .number-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 32px;
+    background: var(--background-secondary);
+    border: none;
+    color: var(--text-muted);
+    cursor: pointer;
+    font-size: 14px;
+    transition: all var(--transition-fast);
+  }
+
+  .number-btn:hover {
+    background: var(--background-modifier-hover);
+    color: var(--text-normal);
+  }
+
+  .number-btn:active {
+    background: var(--interactive-accent);
+    color: var(--text-on-accent);
+  }
+
+  .number-unit {
+    font-size: 11px;
+    color: var(--text-faint);
+    padding: 0 8px 0 2px;
+  }
+
+  /* ─────────────────────────────────────────────────────────────────────────
+     Dropdown / Select
+     ─────────────────────────────────────────────────────────────────────────*/
+  .select-input {
+    padding: 6px 30px 6px 10px;
+    font-size: 13px;
+    background: var(--background-primary);
+    border: 1px solid var(--background-modifier-border);
+    border-radius: var(--item-radius);
+    color: var(--text-normal);
+    outline: none;
+    cursor: pointer;
+    appearance: none;
+    background-image: url("data:image/svg+xml,%3Csvg width='10' height='6' viewBox='0 0 10 6' xmlns='http://www.w3.org/2000/svg'%3E%3Cpath d='M1 1l4 4 4-4' stroke='%23888' stroke-width='1.5' fill='none' stroke-linecap='round'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 10px center;
+    min-width: 180px;
+    transition: border-color var(--transition-fast);
+  }
+
+  .select-input:focus {
+    border-color: var(--interactive-accent);
+  }
+
+  /* ─────────────────────────────────────────────────────────────────────────
+     Slider
+     ─────────────────────────────────────────────────────────────────────────*/
+  .slider-group {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .slider-track {
+    position: relative;
+    width: 120px;
+    height: 4px;
+    background: var(--background-modifier-border);
+    border-radius: 2px;
+    cursor: pointer;
+  }
+
+  .slider-fill {
+    position: absolute;
+    left: 0;
+    top: 0;
+    height: 100%;
+    background: var(--interactive-accent);
+    border-radius: 2px;
+    transition: width var(--transition-fast);
+  }
+
+  .slider-thumb {
+    position: absolute;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    width: 14px;
+    height: 14px;
+    background: var(--text-on-accent);
+    border: 2px solid var(--interactive-accent);
+    border-radius: 50%;
+    cursor: grab;
+    transition: box-shadow var(--transition-fast);
+  }
+
+  .slider-thumb:hover {
+    box-shadow: 0 0 0 4px var(--glow-accent);
+  }
+
+  .slider-value {
+    font-size: 12px;
+    font-family: var(--font-monospace);
+    color: var(--text-muted);
+    min-width: 32px;
+    text-align: right;
+  }
+
+  /* ═══════════════════════════════════════════════════════════════════════════
+     Folder / File List
+     ═══════════════════════════════════════════════════════════════════════════ */
+  .item-list {
+    margin: 8px 0 4px;
+  }
+
+  .item-list-entry {
+    display: flex;
+    align-items: center;
+    padding: 7px 10px;
+    margin-bottom: 4px;
+    background: var(--background-primary-alt);
+    border-radius: var(--item-radius);
+    border: 1px solid transparent;
+    transition: border-color var(--transition-fast), background var(--transition-fast);
+    gap: 8px;
+  }
+
+  .item-list-entry:hover {
+    border-color: var(--background-modifier-border);
+    background: var(--background-secondary-alt);
+  }
+
+  .item-path {
+    font-family: var(--font-monospace);
+    font-size: 12px;
+    color: var(--text-normal);
+    flex-shrink: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .item-path .path-parent {
+    color: var(--text-muted);
+  }
+
+  .item-tags {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+    margin-left: auto;
+  }
+
+  /* Tag pills */
+  .tag-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 9px;
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    border-radius: var(--pill-radius);
+    background: var(--interactive-accent);
+    color: var(--text-on-accent);
+    cursor: pointer;
+    transition: all var(--transition-fast);
+    white-space: nowrap;
+  }
+
+  .tag-pill:hover {
+    background: var(--text-error);
+    transform: scale(0.95);
+  }
+
+  /* Add tag button (dashed circle) */
+  .add-tag-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    border: 1.5px dashed var(--text-faint);
+    border-radius: 50%;
+    background: transparent;
+    color: var(--text-faint);
+    cursor: pointer;
+    font-size: 13px;
+    line-height: 1;
+    transition: all var(--transition-fast);
+    flex-shrink: 0;
+  }
+
+  .add-tag-btn:hover {
+    border-color: var(--interactive-accent);
+    color: var(--interactive-accent);
+    border-style: solid;
+  }
+
+  /* Remove item button */
+  .remove-item-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--text-faint);
+    cursor: pointer;
+    font-size: 15px;
+    transition: all var(--transition-fast);
+    flex-shrink: 0;
+    opacity: 0;
+  }
+
+  .item-list-entry:hover .remove-item-btn {
+    opacity: 1;
+  }
+
+  .remove-item-btn:hover {
+    background: var(--warning-bg);
+    color: var(--text-error);
+  }
+
+  /* Add item row */
+  .add-item-row {
+    display: flex;
+    gap: 6px;
+    margin-top: 6px;
+  }
+
+  .add-item-row .text-input {
+    flex: 1;
+    width: auto;
+    font-family: var(--font-monospace);
+    font-size: 12px;
+  }
+
+  .add-item-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    border: 1px solid var(--background-modifier-border);
+    border-radius: var(--item-radius);
+    background: var(--background-secondary);
+    color: var(--text-muted);
+    cursor: pointer;
+    font-size: 16px;
+    transition: all var(--transition-fast);
+  }
+
+  .add-item-btn:hover {
+    background: var(--interactive-accent);
+    color: var(--text-on-accent);
+    border-color: var(--interactive-accent);
+  }
+
+  /* Empty state */
+  .item-list-empty {
+    padding: 12px;
+    text-align: center;
+    font-size: 12px;
+    color: var(--text-faint);
+    font-style: italic;
+  }
+
+  /* ─────────────────────────────────────────────────────────────────────────
+     Pattern Input (comma-separated)
+     ─────────────────────────────────────────────────────────────────────────*/
+  .pattern-input {
+    width: 100%;
+    padding: 8px 10px;
+    font-family: var(--font-monospace);
+    font-size: 12px;
+    background: var(--background-primary);
+    border: 1px solid var(--background-modifier-border);
+    border-radius: var(--item-radius);
+    color: var(--text-normal);
+    outline: none;
+    transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+  }
+
+  .pattern-input:focus {
+    border-color: var(--interactive-accent);
+    box-shadow: 0 0 0 2px var(--glow-accent);
+  }
+
+  .full-width-control {
+    margin-top: 8px;
+    width: 100%;
+  }
+
+  /* ═══════════════════════════════════════════════════════════════════════════
+     Advanced Sub-collapse (within a section)
+     ═══════════════════════════════════════════════════════════════════════════ */
+  .sub-collapse {
+    margin-top: 12px;
+    border: 1px solid var(--background-modifier-border);
+    border-radius: var(--item-radius);
+    overflow: hidden;
+  }
+
+  .sub-collapse-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    background: var(--background-primary-alt);
+    cursor: pointer;
+    user-select: none;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-muted);
+    transition: background var(--transition-fast);
+  }
+
+  .sub-collapse-header:hover {
+    background: var(--background-modifier-hover);
+    color: var(--text-normal);
+  }
+
+  .sub-collapse-chevron {
+    width: 12px;
+    height: 12px;
+    transition: transform var(--transition-med);
+  }
+
+  .sub-collapse.collapsed .sub-collapse-chevron {
+    transform: rotate(-90deg);
+  }
+
+  .sub-collapse-content {
+    padding: 4px 12px 12px;
+    max-height: 1000px;
+    opacity: 1;
+    transition: max-height 0.3s ease, opacity 0.2s ease, padding 0.3s ease;
+  }
+
+  .sub-collapse.collapsed .sub-collapse-content {
+    max-height: 0;
+    opacity: 0;
+    padding-top: 0;
+    padding-bottom: 0;
+    overflow: hidden;
+  }
+
+  /* Format type label inside sub-collapse */
+  .format-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-muted);
+    margin: 12px 0 6px;
+  }
+
+  .format-label:first-child {
+    margin-top: 8px;
+  }
+
+  .format-icon {
+    width: 14px;
+    height: 14px;
+    opacity: 0.6;
+  }
+
+  /* ═══════════════════════════════════════════════════════════════════════════
+     Buttons
+     ═══════════════════════════════════════════════════════════════════════════ */
+  .btn {
+    padding: 7px 16px;
+    font-size: 12.5px;
+    font-weight: 500;
+    border: 1px solid var(--background-modifier-border);
+    border-radius: var(--item-radius);
+    background: var(--background-secondary);
+    color: var(--text-normal);
+    cursor: pointer;
+    transition: all var(--transition-fast);
+    white-space: nowrap;
+  }
+
+  .btn:hover {
+    background: var(--background-modifier-hover);
+    border-color: var(--text-faint);
+  }
+
+  .btn-primary {
+    background: var(--interactive-accent);
+    color: var(--text-on-accent);
+    border-color: var(--interactive-accent);
+  }
+
+  .btn-primary:hover {
+    background: var(--interactive-accent-hover);
+    border-color: var(--interactive-accent-hover);
+  }
+
+  .btn-danger {
+    background: transparent;
+    color: var(--danger-color);
+    border-color: var(--danger-color);
+  }
+
+  .btn-danger:hover {
+    background: var(--danger-color);
+    color: var(--text-on-accent);
+  }
+
+  .btn-danger.confirming {
+    background: var(--danger-hover);
+    color: var(--text-on-accent);
+    border-color: var(--danger-hover);
+    animation: danger-pulse 1s ease-in-out infinite;
+  }
+
+  @keyframes danger-pulse {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(229, 72, 77, 0.3); }
+    50% { box-shadow: 0 0 0 4px rgba(229, 72, 77, 0.1); }
+  }
+
+  .btn-success {
+    background: var(--text-success);
+    color: var(--text-on-accent);
+    border-color: var(--text-success);
+  }
+
+  .btn-group {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  /* ─────────────────────────────────────────────────────────────────────────
+     Inline status for buttons
+     ─────────────────────────────────────────────────────────────────────────*/
+  .btn .btn-dot {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    margin-right: 6px;
+    vertical-align: middle;
+  }
+
+  .btn .btn-dot.green { background: var(--text-success); }
+  .btn .btn-dot.red { background: var(--text-error); }
+
+  /* ═══════════════════════════════════════════════════════════════════════════
+     File Tag Management
+     ═══════════════════════════════════════════════════════════════════════════ */
+  .file-tag-entry {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 8px 10px;
+    margin-bottom: 4px;
+    background: var(--background-primary-alt);
+    border-radius: var(--item-radius);
+    border: 1px solid transparent;
+    transition: border-color var(--transition-fast);
+  }
+
+  .file-tag-entry:hover {
+    border-color: var(--background-modifier-border);
+  }
+
+  .file-tag-path {
+    font-family: var(--font-monospace);
+    font-size: 12px;
+    color: var(--text-normal);
+    line-height: 22px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1;
+  }
+
+  .file-tag-list {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+
+  .file-tag-mode {
+    font-size: 9px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    padding: 2px 6px;
+    border-radius: var(--pill-radius);
+    margin-right: 2px;
+  }
+
+  .file-tag-mode.additive {
+    background: rgba(70, 167, 88, 0.15);
+    color: var(--text-success);
+  }
+
+  .file-tag-mode.override {
+    background: rgba(229, 161, 0, 0.15);
+    color: #e5a100;
+  }
+
+  /* ═══════════════════════════════════════════════════════════════════════════
+     Purge Confirmation Flow
+     ═══════════════════════════════════════════════════════════════════════════ */
+  .purge-flow {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .purge-confirm-input {
+    padding: 6px 10px;
+    font-family: var(--font-monospace);
+    font-size: 12px;
+    background: var(--background-primary);
+    border: 1px solid var(--danger-color);
+    border-radius: var(--item-radius);
+    color: var(--text-error);
+    outline: none;
+    width: 160px;
+    animation: shake-in 0.3s ease;
+  }
+
+  @keyframes shake-in {
+    0%, 100% { transform: translateX(0); }
+    25% { transform: translateX(-3px); }
+    75% { transform: translateX(3px); }
+  }
+
+  .purge-confirm-input::placeholder {
+    color: rgba(229, 72, 77, 0.4);
+  }
+
+  /* ═══════════════════════════════════════════════════════════════════════════
+     Metadata Toggle Row
+     ═══════════════════════════════════════════════════════════════════════════ */
+  .metadata-toggles {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+    margin-top: 8px;
+  }
+
+  .metadata-toggle-card {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    padding: 12px 8px;
+    background: var(--background-primary-alt);
+    border: 1px solid var(--background-modifier-border);
+    border-radius: var(--item-radius);
+    cursor: pointer;
+    transition: all var(--transition-fast);
+    text-align: center;
+  }
+
+  .metadata-toggle-card:hover {
+    background: var(--background-modifier-hover);
+  }
+
+  .metadata-toggle-card.active {
+    border-color: var(--interactive-accent);
+    background: var(--glow-accent);
+  }
+
+  .metadata-toggle-card .meta-icon {
+    font-size: 18px;
+    opacity: 0.5;
+    transition: opacity var(--transition-fast);
+  }
+
+  .metadata-toggle-card.active .meta-icon {
+    opacity: 1;
+  }
+
+  .metadata-toggle-card .meta-label {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-muted);
+  }
+
+  .metadata-toggle-card.active .meta-label {
+    color: var(--text-normal);
+  }
+
+  /* ═══════════════════════════════════════════════════════════════════════════
+     Scrollbar Styling
+     ═══════════════════════════════════════════════════════════════════════════ */
+  ::-webkit-scrollbar {
+    width: 8px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: var(--background-modifier-border);
+    border-radius: 4px;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--text-faint);
+  }
+</style>
+</head>
+<body>
+
+<div class="settings-container">
+
+  <!-- ═══════════════════════════════════════════════════════════════════════
+       Header
+       ═══════════════════════════════════════════════════════════════════════ -->
+  <div class="settings-header">
+    <h1>ChromaDB Sync</h1>
+    <div class="header-actions">
+      <button class="header-btn" onclick="expandAll()">Expand All</button>
+      <button class="header-btn" onclick="collapseAll()">Collapse All</button>
+    </div>
+  </div>
+
+  <!-- ═══════════════════════════════════════════════════════════════════════
+       Master Control
+       ═══════════════════════════════════════════════════════════════════════ -->
+  <div class="master-control" id="masterControl">
+    <div class="master-left">
+      <div class="status-dot" id="masterDot"></div>
+      <div class="master-info">
+        <h3>Sync Engine</h3>
+        <p id="masterStatus">Connected — last sync 2 min ago</p>
+      </div>
+    </div>
+    <label class="toggle-switch">
+      <input type="checkbox" checked id="masterToggle" onchange="toggleMaster()">
+      <span class="toggle-track"></span>
+    </label>
+  </div>
+
+  <!-- ═══════════════════════════════════════════════════════════════════════
+       Connection & Sync
+       ═══════════════════════════════════════════════════════════════════════ -->
+  <div class="section" id="sectionConnection">
+    <div class="section-header" onclick="toggleSection('sectionConnection')">
+      <svg class="section-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="4 6 8 10 12 6"/></svg>
+      <span class="section-title">Connection & Sync</span>
+    </div>
+    <div class="section-content">
+
+      <div class="setting-row">
+        <div class="setting-label">
+          <div class="name">Backend URL</div>
+          <div class="desc">URL of the obsidian-sync backend API</div>
+        </div>
+        <div class="setting-control">
+          <div class="input-with-status">
+            <input class="text-input url-input" type="text" value="http://10.10.10.136:8002" placeholder="http://localhost:8002">
+            <div class="status-dot" style="width:8px;height:8px;"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-label">
+          <div class="name">Collection name</div>
+          <div class="desc">ChromaDB collection. Empty = vault name</div>
+        </div>
+        <div class="setting-control">
+          <input class="text-input" type="text" placeholder="obsidian-vault" value="my-vault">
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-label">
+          <div class="name">Ollama model</div>
+          <div class="desc">Model for AI synthesis queries</div>
+        </div>
+        <div class="setting-control">
+          <select class="select-input">
+            <option>(Backend default)</option>
+            <option selected>llama3.2:3b</option>
+            <option>mistral:7b</option>
+            <option>gemma2:9b</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="sub-header">
+        <h4>Automatic Sync</h4>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-label">
+          <div class="name">Enable periodic sync</div>
+          <div class="desc">Auto-sync modified files at regular intervals</div>
+        </div>
+        <div class="setting-control">
+          <label class="toggle-switch">
+            <input type="checkbox" checked>
+            <span class="toggle-track"></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-label">
+          <div class="name">Sync interval</div>
+          <div class="desc">How often to sync modified files</div>
+        </div>
+        <div class="setting-control">
+          <div class="slider-group">
+            <div class="slider-track">
+              <div class="slider-fill" style="width: 25%"></div>
+              <div class="slider-thumb" style="left: 25%"></div>
+            </div>
+            <span class="slider-value">15m</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="sub-header">
+        <h4>Performance</h4>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-label">
+          <div class="name">Batch size</div>
+          <div class="desc">Files per batch (lower = gentler on system)</div>
+        </div>
+        <div class="setting-control">
+          <div class="number-input-group">
+            <button class="number-btn" onclick="adjustNumber(this, -5)">−</button>
+            <input type="number" value="20" min="5" max="50" step="5">
+            <button class="number-btn" onclick="adjustNumber(this, 5)">+</button>
+          </div>
+          <span class="number-unit">files</span>
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-label">
+          <div class="name">Batch delay</div>
+          <div class="desc">Pause between batches during full sync</div>
+        </div>
+        <div class="setting-control">
+          <div class="number-input-group">
+            <button class="number-btn" onclick="adjustNumber(this, -1)">−</button>
+            <input type="number" value="2" min="0" max="10" step="1">
+            <button class="number-btn" onclick="adjustNumber(this, 1)">+</button>
+          </div>
+          <span class="number-unit">sec</span>
+        </div>
+      </div>
+
+      <div class="sub-header">
+        <h4>Status Bar</h4>
+      </div>
+
+      <div class="setting-row" style="border-bottom:none">
+        <div class="setting-label">
+          <div class="name">Click to open panel</div>
+          <div class="desc">Left-click status bar to open ChromaDB panel</div>
+        </div>
+        <div class="setting-control">
+          <label class="toggle-switch">
+            <input type="checkbox" checked>
+            <span class="toggle-track"></span>
+          </label>
+        </div>
+      </div>
+
+    </div>
+  </div>
+
+  <!-- ═══════════════════════════════════════════════════════════════════════
+       Content Selection
+       ═══════════════════════════════════════════════════════════════════════ -->
+  <div class="section" id="sectionContent">
+    <div class="section-header" onclick="toggleSection('sectionContent')">
+      <svg class="section-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="4 6 8 10 12 6"/></svg>
+      <span class="section-title">Content Selection</span>
+      <span class="section-badge">3 folders</span>
+    </div>
+    <div class="section-content">
+
+      <!-- Include Rules -->
+      <div class="sub-header">
+        <h4>Include Rules</h4>
+        <span class="sub-badge">3 folders · 1 file</span>
+      </div>
+      <p class="sub-description">Only sync files within these folders. Tags are used for filtering searches.</p>
+
+      <div class="item-list">
+        <div class="item-list-entry">
+          <span class="item-path"><span class="path-parent">01_BCM/</span>Hardware</span>
+          <div class="item-tags">
+            <span class="tag-pill" onclick="this.remove()">bcm</span>
+            <span class="tag-pill" onclick="this.remove()">hardware</span>
+            <button class="add-tag-btn" title="Add tag">+</button>
+          </div>
+          <button class="remove-item-btn" title="Remove">&times;</button>
+        </div>
+        <div class="item-list-entry">
+          <span class="item-path"><span class="path-parent">02_</span>Projects</span>
+          <div class="item-tags">
+            <span class="tag-pill" onclick="this.remove()">projects</span>
+            <button class="add-tag-btn" title="Add tag">+</button>
+          </div>
+          <button class="remove-item-btn" title="Remove">&times;</button>
+        </div>
+        <div class="item-list-entry">
+          <span class="item-path">Reference</span>
+          <div class="item-tags">
+            <span class="tag-pill" onclick="this.remove()">reference</span>
+            <span class="tag-pill" onclick="this.remove()">docs</span>
+            <span class="tag-pill" onclick="this.remove()">manuals</span>
+            <button class="add-tag-btn" title="Add tag">+</button>
+          </div>
+          <button class="remove-item-btn" title="Remove">&times;</button>
+        </div>
+      </div>
+      <div class="add-item-row">
+        <input class="text-input" type="text" placeholder="Type folder path...">
+        <button class="add-item-btn" title="Add folder">+</button>
+      </div>
+
+      <div style="margin-top: 16px;">
+        <div class="setting-row" style="padding-top:0;border-bottom:none">
+          <div class="setting-label">
+            <div class="name">Always include files</div>
+            <div class="desc">Files synced regardless of folder rules</div>
+          </div>
+        </div>
+        <div class="item-list">
+          <div class="item-list-entry">
+            <span class="item-path"><span class="path-parent">special/</span>important-doc.pdf</span>
+            <div class="item-tags"></div>
+            <button class="remove-item-btn" title="Remove">&times;</button>
+          </div>
+        </div>
+        <div class="add-item-row">
+          <input class="text-input" type="text" placeholder="Type file path...">
+          <button class="add-item-btn" title="Add file">+</button>
+        </div>
+      </div>
+
+      <!-- Exclude Rules -->
+      <div class="sub-header">
+        <h4>Exclude Rules</h4>
+        <span class="sub-badge">2 folders · 1 pattern</span>
+      </div>
+
+      <div class="item-list">
+        <div class="item-list-entry">
+          <span class="item-path">.obsidian</span>
+          <div class="item-tags"></div>
+          <button class="remove-item-btn" title="Remove">&times;</button>
+        </div>
+        <div class="item-list-entry">
+          <span class="item-path">.trash</span>
+          <div class="item-tags"></div>
+          <button class="remove-item-btn" title="Remove">&times;</button>
+        </div>
+      </div>
+      <div class="add-item-row">
+        <input class="text-input" type="text" placeholder="Type folder path...">
+        <button class="add-item-btn" title="Add folder">+</button>
+      </div>
+
+      <div class="setting-row" style="margin-top:12px">
+        <div class="setting-label">
+          <div class="name">Exclude patterns</div>
+          <div class="desc">Glob patterns, comma-separated</div>
+        </div>
+      </div>
+      <div class="full-width-control">
+        <input class="pattern-input" type="text" placeholder="**/templates/*.md, **/daily/*.md" value="**/templates/*.md">
+      </div>
+
+    </div>
+  </div>
+
+  <!-- ═══════════════════════════════════════════════════════════════════════
+       Tagging
+       ═══════════════════════════════════════════════════════════════════════ -->
+  <div class="section collapsed" id="sectionTagging">
+    <div class="section-header" onclick="toggleSection('sectionTagging')">
+      <svg class="section-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="4 6 8 10 12 6"/></svg>
+      <span class="section-title">File Tags</span>
+      <span class="section-badge">2 files</span>
+    </div>
+    <div class="section-content">
+
+      <p class="sub-description">
+        Folder tags are set in Content Selection above. These file-level tags add extras or override folder tags for specific files.
+      </p>
+
+      <div class="sub-header">
+        <h4>Additional Tags</h4>
+      </div>
+
+      <div class="item-list">
+        <div class="file-tag-entry">
+          <span class="file-tag-path"><span class="path-parent">docs/</span>important.md</span>
+          <div class="file-tag-list">
+            <span class="file-tag-mode additive">add</span>
+            <span class="tag-pill" onclick="this.remove()">priority</span>
+            <span class="tag-pill" onclick="this.remove()">reference</span>
+            <button class="add-tag-btn" title="Add tag">+</button>
+          </div>
+          <button class="remove-item-btn" style="opacity:1">&times;</button>
+        </div>
+      </div>
+      <div class="add-item-row">
+        <input class="text-input" type="text" placeholder="Type file path...">
+        <button class="add-item-btn" title="Add file">+</button>
+      </div>
+
+      <div class="sub-header">
+        <h4>Tag Overrides</h4>
+      </div>
+      <p class="sub-description">Replaces folder-derived tags entirely for these files.</p>
+
+      <div class="item-list">
+        <div class="file-tag-entry">
+          <span class="file-tag-path"><span class="path-parent">special/</span>standalone.md</span>
+          <div class="file-tag-list">
+            <span class="file-tag-mode override">override</span>
+            <span class="tag-pill" onclick="this.remove()">custom-only</span>
+            <button class="add-tag-btn" title="Add tag">+</button>
+          </div>
+          <button class="remove-item-btn" style="opacity:1">&times;</button>
+        </div>
+      </div>
+      <div class="add-item-row">
+        <input class="text-input" type="text" placeholder="Type file path...">
+        <button class="add-item-btn" title="Add file">+</button>
+      </div>
+
+    </div>
+  </div>
+
+  <!-- ═══════════════════════════════════════════════════════════════════════
+       Document Processing
+       ═══════════════════════════════════════════════════════════════════════ -->
+  <div class="section collapsed" id="sectionProcessing">
+    <div class="section-header" onclick="toggleSection('sectionProcessing')">
+      <svg class="section-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="4 6 8 10 12 6"/></svg>
+      <span class="section-title">Document Processing</span>
+    </div>
+    <div class="section-content">
+
+      <div class="sub-header"><h4>Markdown</h4></div>
+
+      <div class="setting-row">
+        <div class="setting-label">
+          <div class="name">Chunk by headers</div>
+          <div class="desc">Split documents at markdown headers</div>
+        </div>
+        <div class="setting-control">
+          <label class="toggle-switch">
+            <input type="checkbox" checked>
+            <span class="toggle-track"></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-label">
+          <div class="name">Max chunk size</div>
+          <div class="desc">Maximum characters per chunk</div>
+        </div>
+        <div class="setting-control">
+          <div class="number-input-group">
+            <button class="number-btn" onclick="adjustNumber(this, -100)">−</button>
+            <input type="number" value="2000" min="200" max="10000" step="100" style="width:64px">
+            <button class="number-btn" onclick="adjustNumber(this, 100)">+</button>
+          </div>
+          <span class="number-unit">chars</span>
+        </div>
+      </div>
+
+      <!-- Advanced Formats sub-collapse -->
+      <div class="sub-collapse collapsed" id="advancedFormats">
+        <div class="sub-collapse-header" onclick="toggleSubCollapse('advancedFormats')">
+          <svg class="sub-collapse-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="4 6 8 10 12 6"/></svg>
+          <span>Advanced Formats (PDF, XLSX, CSV, DOCX)</span>
+        </div>
+        <div class="sub-collapse-content">
+
+          <div class="format-label">PDF</div>
+          <div class="setting-row">
+            <div class="setting-label"><div class="name">Chunk size</div></div>
+            <div class="setting-control">
+              <div class="number-input-group">
+                <button class="number-btn" onclick="adjustNumber(this, -100)">−</button>
+                <input type="number" value="1000" style="width:64px">
+                <button class="number-btn" onclick="adjustNumber(this, 100)">+</button>
+              </div>
+              <span class="number-unit">chars</span>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-label"><div class="name">Chunk overlap</div></div>
+            <div class="setting-control">
+              <div class="number-input-group">
+                <button class="number-btn" onclick="adjustNumber(this, -50)">−</button>
+                <input type="number" value="200" style="width:64px">
+                <button class="number-btn" onclick="adjustNumber(this, 50)">+</button>
+              </div>
+              <span class="number-unit">chars</span>
+            </div>
+          </div>
+
+          <div class="format-label">XLSX (Excel)</div>
+          <div class="setting-row">
+            <div class="setting-label"><div class="name">Rows per chunk</div></div>
+            <div class="setting-control">
+              <div class="number-input-group">
+                <button class="number-btn" onclick="adjustNumber(this, -1)">−</button>
+                <input type="number" value="10" style="width:56px">
+                <button class="number-btn" onclick="adjustNumber(this, 1)">+</button>
+              </div>
+              <span class="number-unit">rows</span>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-label"><div class="name">Max chunk size</div></div>
+            <div class="setting-control">
+              <div class="number-input-group">
+                <button class="number-btn" onclick="adjustNumber(this, -100)">−</button>
+                <input type="number" value="2000" style="width:64px">
+                <button class="number-btn" onclick="adjustNumber(this, 100)">+</button>
+              </div>
+              <span class="number-unit">chars</span>
+            </div>
+          </div>
+
+          <div class="format-label">CSV</div>
+          <div class="setting-row">
+            <div class="setting-label"><div class="name">Rows per chunk</div></div>
+            <div class="setting-control">
+              <div class="number-input-group">
+                <button class="number-btn" onclick="adjustNumber(this, -1)">−</button>
+                <input type="number" value="10" style="width:56px">
+                <button class="number-btn" onclick="adjustNumber(this, 1)">+</button>
+              </div>
+              <span class="number-unit">rows</span>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="setting-label"><div class="name">Max chunk size</div></div>
+            <div class="setting-control">
+              <div class="number-input-group">
+                <button class="number-btn" onclick="adjustNumber(this, -100)">−</button>
+                <input type="number" value="2000" style="width:64px">
+                <button class="number-btn" onclick="adjustNumber(this, 100)">+</button>
+              </div>
+              <span class="number-unit">chars</span>
+            </div>
+          </div>
+
+          <div class="format-label">DOCX (Word)</div>
+          <div class="setting-row">
+            <div class="setting-label"><div class="name">Chunk size</div></div>
+            <div class="setting-control">
+              <div class="number-input-group">
+                <button class="number-btn" onclick="adjustNumber(this, -100)">−</button>
+                <input type="number" value="1500" style="width:64px">
+                <button class="number-btn" onclick="adjustNumber(this, 100)">+</button>
+              </div>
+              <span class="number-unit">chars</span>
+            </div>
+          </div>
+          <div class="setting-row" style="border-bottom:none">
+            <div class="setting-label"><div class="name">Chunk overlap</div></div>
+            <div class="setting-control">
+              <div class="number-input-group">
+                <button class="number-btn" onclick="adjustNumber(this, -50)">−</button>
+                <input type="number" value="200" style="width:64px">
+                <button class="number-btn" onclick="adjustNumber(this, 50)">+</button>
+              </div>
+              <span class="number-unit">chars</span>
+            </div>
+          </div>
+
+        </div>
+      </div>
+
+      <div class="sub-header" style="margin-top:18px"><h4>Metadata Extraction</h4></div>
+
+      <div class="metadata-toggles">
+        <div class="metadata-toggle-card active" onclick="this.classList.toggle('active')">
+          <span class="meta-icon">{ }</span>
+          <span class="meta-label">Frontmatter</span>
+        </div>
+        <div class="metadata-toggle-card active" onclick="this.classList.toggle('active')">
+          <span class="meta-icon">[[ ]]</span>
+          <span class="meta-label">Wikilinks</span>
+        </div>
+        <div class="metadata-toggle-card active" onclick="this.classList.toggle('active')">
+          <span class="meta-icon">#</span>
+          <span class="meta-label">Tags</span>
+        </div>
+      </div>
+
+    </div>
+  </div>
+
+  <!-- ═══════════════════════════════════════════════════════════════════════
+       Maintenance
+       ═══════════════════════════════════════════════════════════════════════ -->
+  <div class="section" id="sectionMaintenance">
+    <div class="section-header" onclick="toggleSection('sectionMaintenance')">
+      <svg class="section-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><polyline points="4 6 8 10 12 6"/></svg>
+      <span class="section-title">Maintenance</span>
+    </div>
+    <div class="section-content">
+
+      <div class="setting-row">
+        <div class="setting-label">
+          <div class="name">Actions</div>
+          <div class="desc">Test connectivity, preview changes, or run a full sync</div>
+        </div>
+        <div class="setting-control">
+          <div class="btn-group">
+            <button class="btn" onclick="testConnection(this)">
+              <span class="btn-dot green" id="connDot"></span>Test
+            </button>
+            <button class="btn" onclick="this.textContent='Scanning...'">Preview</button>
+            <button class="btn btn-primary">Sync All</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="sub-header"><h4>Danger Zone</h4></div>
+
+      <div class="setting-row">
+        <div class="setting-label">
+          <div class="name">Purge collection</div>
+          <div class="desc">Permanently delete all data in "my-vault"</div>
+        </div>
+        <div class="setting-control">
+          <div class="purge-flow" id="purgeFlow">
+            <button class="btn btn-danger" id="purgeBtn" onclick="startPurge()">Purge</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="sub-header"><h4>Debug</h4></div>
+
+      <div class="setting-row">
+        <div class="setting-label">
+          <div class="name">Enable debug logging</div>
+          <div class="desc">Write logs to chromadb-sync-debug.log</div>
+        </div>
+        <div class="setting-control">
+          <label class="toggle-switch">
+            <input type="checkbox" checked>
+            <span class="toggle-track"></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="setting-row" style="border-bottom:none">
+        <div class="setting-label">
+          <div class="name">Clear debug log</div>
+          <div class="desc">Delete log file contents</div>
+        </div>
+        <div class="setting-control">
+          <button class="btn" onclick="this.textContent='Cleared!';setTimeout(()=>this.textContent='Clear',1500)">Clear</button>
+        </div>
+      </div>
+
+    </div>
+  </div>
+
+</div>
+
+<script>
+  // ═══════════════════════════════════════════════════════════════════════════
+  // Interactive Logic
+  // ═══════════════════════════════════════════════════════════════════════════
+
+  function toggleSection(id) {
+    document.getElementById(id).classList.toggle('collapsed');
+  }
+
+  function toggleSubCollapse(id) {
+    document.getElementById(id).classList.toggle('collapsed');
+  }
+
+  function expandAll() {
+    document.querySelectorAll('.section').forEach(s => s.classList.remove('collapsed'));
+  }
+
+  function collapseAll() {
+    document.querySelectorAll('.section').forEach(s => s.classList.add('collapsed'));
+  }
+
+  function toggleMaster() {
+    const on = document.getElementById('masterToggle').checked;
+    const ctrl = document.getElementById('masterControl');
+    const dot = document.getElementById('masterDot');
+    const status = document.getElementById('masterStatus');
+
+    if (on) {
+      ctrl.classList.remove('disabled');
+      dot.className = 'status-dot';
+      status.textContent = 'Connected — last sync 2 min ago';
+    } else {
+      ctrl.classList.add('disabled');
+      dot.className = 'status-dot disconnected';
+      status.textContent = 'Sync disabled — no activity';
+    }
+  }
+
+  function adjustNumber(btn, delta) {
+    const input = btn.parentElement.querySelector('input');
+    const min = parseInt(input.min) || -Infinity;
+    const max = parseInt(input.max) || Infinity;
+    const newVal = Math.min(max, Math.max(min, parseInt(input.value) + delta));
+    input.value = newVal;
+  }
+
+  function testConnection(btn) {
+    const dot = document.getElementById('connDot');
+    dot.className = 'btn-dot';
+    dot.style.background = '#e5a100';
+    btn.querySelector('span').nextSibling.textContent = 'esting...';
+
+    setTimeout(() => {
+      dot.className = 'btn-dot green';
+      dot.style.background = '';
+      btn.innerHTML = '<span class="btn-dot green"></span>Connected!';
+      setTimeout(() => {
+        btn.innerHTML = '<span class="btn-dot green" id="connDot"></span>Test';
+      }, 2000);
+    }, 800);
+  }
+
+  let purgeStep = 0;
+
+  function startPurge() {
+    const flow = document.getElementById('purgeFlow');
+    const btn = document.getElementById('purgeBtn');
+
+    if (purgeStep === 0) {
+      purgeStep = 1;
+      btn.textContent = 'Are you sure?';
+      btn.classList.add('confirming');
+
+      setTimeout(() => {
+        if (purgeStep === 1) {
+          purgeStep = 0;
+          btn.textContent = 'Purge';
+          btn.classList.remove('confirming');
+        }
+      }, 4000);
+
+    } else if (purgeStep === 1) {
+      purgeStep = 2;
+      btn.textContent = 'CONFIRM';
+
+      const input = document.createElement('input');
+      input.className = 'purge-confirm-input';
+      input.placeholder = 'Type "my-vault"';
+      flow.insertBefore(input, btn);
+      input.focus();
+
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && input.value === 'my-vault') {
+          btn.classList.remove('confirming', 'btn-danger');
+          btn.classList.add('btn-success');
+          btn.textContent = 'Purged!';
+          input.remove();
+          purgeStep = 0;
+          setTimeout(() => {
+            btn.className = 'btn btn-danger';
+            btn.textContent = 'Purge';
+          }, 2000);
+        } else if (e.key === 'Escape') {
+          input.remove();
+          purgeStep = 0;
+          btn.textContent = 'Purge';
+          btn.classList.remove('confirming');
+        }
+      });
+    }
+  }
+</script>
+
+</body>
+</html>

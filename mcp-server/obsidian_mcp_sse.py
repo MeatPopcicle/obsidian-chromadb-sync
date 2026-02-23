@@ -214,7 +214,7 @@ async def _search_vault(
             "top_k":      top_k
         }
         if folder_tag:
-            payload["folder_tag"] = folder_tag
+            payload["folder_tags"] = folder_tag
 
         response = await client.post(f"{BACKEND_URL}/query", json=payload)
         response.raise_for_status()
@@ -275,7 +275,7 @@ async def _synthesize_answer(
             "top_k":      top_k
         }
         if folder_tag:
-            payload["folder_tag"] = folder_tag
+            payload["folder_tags"] = folder_tag
         if model:
             payload["model"] = model
 

@@ -1,21 +1,49 @@
 {
   "syncEnabled": true,
   "debugEnabled": true,
-  "chromaDbUrl": "http://10.10.10.136:8001",
+  "chromaDbUrl": "http://10.10.10.30:8002",
   "collectionName": "",
+  "ollamaModel": "",
   "enablePeriodicSync": false,
   "syncIntervalMinutes": 15,
   "chunkByHeaders": true,
   "maxChunkSize": 2000,
   "includeFolders": [
-    "40 Knowledge Base"
+    {
+      "path": "40 Knowledge Base/41 Tools/41.05 RUN.AI/runai-docs-2026-02-11",
+      "tags": []
+    },
+    {
+      "path": "40 Knowledge Base/41 Tools/41.02 Bright Cluster Manager (BMC)/40.02.01 Manuals/BCM 11",
+      "tags": []
+    },
+    {
+      "path": "40 Knowledge Base/41 Tools/41.02 Bright Cluster Manager (BMC)/41.01 SLURM",
+      "tags": []
+    },
+    {
+      "path": "40 Knowledge Base/41 Tools/41.05 RUN.AI",
+      "tags": []
+    }
   ],
-  "excludeFolders": [
-    ".obsidian",
-    ".trash"
-  ],
+  "excludeFolders": [],
   "excludePatterns": [],
+  "includeFiles": [],
+  "excludeFiles": [],
+  "fileTags": {},
+  "fileTagOverrides": {},
   "includeFrontmatter": true,
   "includeWikilinks": true,
-  "includeTags": true
+  "includeTags": true,
+  "batchSyncSize": 20,
+  "batchSyncDelayMs": 5000,
+  "pdfChunkSize": 1000,
+  "pdfChunkOverlap": 200,
+  "xlsxRowsPerChunk": 10,
+  "xlsxMaxChunkSize": 2000,
+  "csvRowsPerChunk": 10,
+  "csvMaxChunkSize": 2000,
+  "docxChunkSize": 1500,
+  "docxChunkOverlap": 200,
+  "statusBarClickOpensPanel": true
 }

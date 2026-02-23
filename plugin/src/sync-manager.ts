@@ -4,7 +4,7 @@
 // ════════════════════════════════════════════════════════════════════════════
 
 import { App, TFile } from "obsidian";
-import type { ChromaDBSyncSettings } from "./settings";
+import type { ChromaDBSyncSettings, FolderEntry } from "./settings";
 import { ChromaDBClient } from "./chromadb-client";
 import type { DebugLogger } from "./debug-logger";
 
@@ -33,35 +33,17 @@ const DOCX_EXTENSIONS     = ["docx"];
 // ─────────────────────────────────────────────────────────────────────────────
 
 /**
- * Strip common prefixes from folder names.
- * Handles patterns like:
- *   - "01_BCM11"    → "BCM11"
- *   - "1.2.3 Docs"  → "Docs"
- *   - "_Archive"    → "Archive"
- *   - "BCM11"       → "BCM11" (no prefix)
+ * Suggest a tag from a folder path by cleaning the last segment.
+ * Used for UI suggestions when adding a folder.
+ *   - "01_BCM11"    → "bcm11"
+ *   - "1.2.3 Docs"  → "docs"
+ *   - "_Archive"    → "archive"
  */
-function stripFolderPrefix(folderName: string): string {
-    // Pattern: digits/dots followed by underscore or space, OR lone underscore
-    // ^([\d.]+[_\s]|_) - one or more digits/dots then separator, or just underscore
-    return folderName.replace(/^([\d.]+[_\s]|_)/, "").trim();
-}
-
-/**
- * Extract auto-derived folder tag from a file path.
- * Uses the immediate parent folder with prefix stripped.
- * Normalized to lowercase for case-insensitive matching.
- */
-function getAutoFolderTag(filePath: string): string {
-    const parts = filePath.split("/");
-
-    // If file is at root level, no folder tag
-    if (parts.length < 2) {
-        return "";
-    }
-
-    // Get immediate parent folder, strip prefix, normalize to lowercase
-    const parentFolder = parts[parts.length - 2];
-    return stripFolderPrefix(parentFolder).toLowerCase();
+export function suggestTagFromPath(folderPath: string): string {
+    const parts = folderPath.split("/");
+    const lastPart = parts[parts.length - 1] || "";
+    // Strip common numeric/underscore prefixes, lowercase
+    return lastPart.replace(/^([\d.]+[_\s]|_)/, "").trim().toLowerCase();
 }
 
 /**
@@ -224,8 +206,8 @@ export class SyncManager {
         // ─────────────────────────────────────────────────────────────────────
         if (this.settings.includeFolders.length > 0) {
             let inIncludedFolder = false;
-            for (const folder of this.settings.includeFolders) {
-                if (path.startsWith(folder + "/") || path === folder) {
+            for (const entry of this.settings.includeFolders) {
+                if (path.startsWith(entry.path + "/") || path === entry.path) {
                     inIncludedFolder = true;
                     break;
                 }
@@ -257,35 +239,39 @@ export class SyncManager {
     }
 
     /**
-     * Get folder tags for a file, combining auto-derived, folder-level, and file-level tags.
+     * Get folder tags for a file from FolderEntry tags + file-level overrides.
      * Returns pipe-delimited string for storage: "|tag1|tag2|"
+     *
+     * Priority:
+     *   1. fileTagOverrides (replaces everything)
+     *   2. Best-matching FolderEntry.tags
+     *   3. fileTags (additional per-file tags)
      */
     getFolderTags(filePath: string): string {
-        // Check for tag override first (highest priority - replaces all auto tags)
+        // Check for tag override first (highest priority - replaces all tags)
         const overrides = this.settings.fileTagOverrides?.[filePath];
         if (overrides && overrides.length > 0) {
             return formatFolderTags(overrides);
         }
 
-        // Start with auto-derived tag from immediate parent folder
         const tags: string[] = [];
-        const autoTag = getAutoFolderTag(filePath);
-        if (autoTag) {
-            tags.push(autoTag);
-        }
 
-        // Add tags from ancestor folders (settings.folderTags)
-        // Check each ancestor folder from most specific to root
-        if (this.settings.folderTags) {
-            const parts = filePath.split("/");
-            // Build ancestor paths: "a/b/c/file.md" -> ["a/b/c", "a/b", "a"]
-            for (let i = parts.length - 2; i >= 0; i--) {
-                const folderPath = parts.slice(0, i + 1).join("/");
-                const folderTagList = this.settings.folderTags[folderPath];
-                if (folderTagList && folderTagList.length > 0) {
-                    tags.push(...folderTagList);
+        // Find best matching FolderEntry (most specific path wins)
+        let bestMatch:    FolderEntry | null = null;
+        let bestMatchLen: number = 0;
+
+        for (const entry of this.settings.includeFolders) {
+            const normalized = entry.path.replace(/^\/+/, "").replace(/\/+$/, "");
+            if (filePath.startsWith(normalized + "/") || filePath === normalized) {
+                if (normalized.length > bestMatchLen) {
+                    bestMatch    = entry;
+                    bestMatchLen = normalized.length;
                 }
             }
+        }
+
+        if (bestMatch && bestMatch.tags.length > 0) {
+            tags.push(...bestMatch.tags);
         }
 
         // Add custom file-specific tags
