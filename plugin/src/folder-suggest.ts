@@ -595,10 +595,11 @@ export class FolderTagListSetting {
             const itemEl = this.listEl.createEl("div", { cls: "folder-list-item ftl-entry" });
 
             // ── Path ──
-            itemEl.createEl("span", {
+            const pathEl = itemEl.createEl("span", {
                 cls:  "folder-list-path ftl-path",
                 text: entry.path,
             });
+            pathEl.title = entry.path;
 
             // ── Tag pills ──
             const tagsEl = itemEl.createEl("span", { cls: "ftl-tags" });
@@ -738,12 +739,18 @@ export class FolderTagListSetting {
         style.textContent = `
             .ftl-entry {
                 flex-wrap: wrap;
-                gap: 4px;
+                gap: 6px;
             }
 
             .ftl-path {
-                flex: 0 1 auto;
+                flex: 1 1 100%;
                 min-width: 0;
+                white-space: normal;
+                word-break: break-all;
+                overflow: visible;
+                text-overflow: unset;
+                font-family: var(--font-monospace);
+                font-size: 12px;
             }
 
             .ftl-tags {
