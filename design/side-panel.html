@@ -1,0 +1,884 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ChromaDB — Vault Query Panel</title>
+<style>
+  /* ═══════════════════════════════════════════════════════════════════════════
+     Obsidian Theme Variables (Dark)
+     ═══════════════════════════════════════════════════════════════════════════ */
+  :root {
+    --background-primary:         #1e1e1e;
+    --background-primary-alt:     #252525;
+    --background-secondary:       #262626;
+    --background-secondary-alt:   #2a2a2a;
+    --background-modifier-border: #393939;
+    --background-modifier-hover:  #333333;
+    --text-normal:                #dcddde;
+    --text-muted:                 #888888;
+    --text-faint:                 #555555;
+    --text-on-accent:             #ffffff;
+    --text-error:                 #e5484d;
+    --text-success:               #46a758;
+    --interactive-accent:         #7c5cbf;
+    --interactive-accent-hover:   #9171d1;
+    --font-monospace:             'JetBrains Mono', 'Fira Code', 'Cascadia Code', monospace;
+    --font-interface:             -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+
+    --panel-width:                380px;
+    --radius-sm:                  4px;
+    --radius-md:                  6px;
+    --radius-lg:                  8px;
+    --t-fast:                     0.12s ease;
+    --t-med:                      0.2s ease;
+    --accent-glow:                rgba(124, 92, 191, 0.12);
+    --source-accent:              #5a9;
+    --source-accent-dim:          rgba(85, 170, 153, 0.1);
+  }
+
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    font-family: var(--font-interface);
+    background: var(--background-primary);
+    color: var(--text-normal);
+    font-size: 13px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    display: flex;
+    justify-content: center;
+    padding: 20px;
+    min-height: 100vh;
+  }
+
+  /* ═══════════════════════════════════════════════════════════════════════════
+     Panel Shell
+     ═══════════════════════════════════════════════════════════════════════════ */
+  .panel {
+    width: var(--panel-width);
+    height: 92vh;
+    display: flex;
+    flex-direction: column;
+    background: var(--background-primary);
+    border: 1px solid var(--background-modifier-border);
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+    position: relative;
+  }
+
+  /* ─────────────────────────────────────────────────────────────────────────
+     Panel Header
+     ─────────────────────────────────────────────────────────────────────────*/
+  .panel-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--background-modifier-border);
+    background: var(--background-secondary);
+    flex-shrink: 0;
+  }
+
+  .panel-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+  }
+
+  .panel-title-icon {
+    width: 16px;
+    height: 16px;
+    opacity: 0.6;
+  }
+
+  .panel-actions {
+    display: flex;
+    gap: 4px;
+  }
+
+  .panel-action-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    border: none;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+    transition: all var(--t-fast);
+  }
+
+  .panel-action-btn:hover {
+    background: var(--background-modifier-hover);
+    color: var(--text-normal);
+  }
+
+  /* ═══════════════════════════════════════════════════════════════════════════
+     Query Input Area
+     ═══════════════════════════════════════════════════════════════════════════ */
+  .query-area {
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--background-modifier-border);
+    flex-shrink: 0;
+  }
+
+  .query-input-wrapper {
+    position: relative;
+    display: flex;
+    align-items: flex-start;
+    background: var(--background-secondary);
+    border: 1px solid var(--background-modifier-border);
+    border-radius: var(--radius-md);
+    transition: border-color var(--t-fast);
+    overflow: hidden;
+  }
+
+  .query-input-wrapper:focus-within {
+    border-color: var(--interactive-accent);
+    box-shadow: 0 0 0 2px var(--accent-glow);
+  }
+
+  .query-input {
+    flex: 1;
+    padding: 9px 12px;
+    border: none;
+    background: transparent;
+    color: var(--text-normal);
+    font-size: 13px;
+    font-family: var(--font-interface);
+    outline: none;
+    resize: none;
+    min-height: 36px;
+    max-height: 80px;
+    line-height: 1.4;
+  }
+
+  .query-input::placeholder { color: var(--text-faint); }
+
+  .query-submit-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 12px;
+    align-self: stretch;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+    transition: all var(--t-fast);
+  }
+
+  .query-submit-btn:hover {
+    color: var(--interactive-accent);
+    background: var(--accent-glow);
+  }
+
+  /* Filter + mode row */
+  .query-options {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 8px;
+  }
+
+  .filter-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 8px;
+    font-size: 11px;
+    color: var(--text-muted);
+    background: var(--background-secondary);
+    border: 1px solid var(--background-modifier-border);
+    border-radius: 100px;
+    cursor: pointer;
+    transition: all var(--t-fast);
+    white-space: nowrap;
+  }
+
+  .filter-pill:hover { border-color: var(--text-faint); color: var(--text-normal); }
+
+  .filter-pill.active {
+    background: var(--accent-glow);
+    border-color: var(--interactive-accent);
+    color: var(--interactive-accent);
+  }
+
+  .filter-pill .pill-x {
+    font-size: 12px;
+    margin-left: 2px;
+    opacity: 0.6;
+  }
+
+  .filter-pill .pill-x:hover { opacity: 1; color: var(--text-error); }
+
+  .mode-switch {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    margin-left: auto;
+    font-size: 11px;
+    color: var(--text-muted);
+    cursor: pointer;
+    user-select: none;
+    transition: color var(--t-fast);
+  }
+
+  .mode-switch:hover { color: var(--text-normal); }
+  .mode-switch.active { color: var(--interactive-accent); }
+
+  .mode-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    border: 1.5px solid var(--text-faint);
+    transition: all var(--t-fast);
+  }
+
+  .mode-switch.active .mode-dot {
+    background: var(--interactive-accent);
+    border-color: var(--interactive-accent);
+    box-shadow: 0 0 6px rgba(124, 92, 191, 0.4);
+  }
+
+  /* ═══════════════════════════════════════════════════════════════════════════
+     Results Area
+     ═══════════════════════════════════════════════════════════════════════════ */
+  .results-area {
+    flex: 1;
+    overflow-y: auto;
+  }
+
+  .results-area::-webkit-scrollbar { width: 6px; }
+  .results-area::-webkit-scrollbar-thumb { background: var(--background-modifier-border); border-radius: 3px; }
+
+  /* Empty state */
+  .results-empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 60px 30px;
+    text-align: center;
+    gap: 12px;
+  }
+
+  .results-empty-icon { font-size: 32px; opacity: 0.15; }
+
+  .results-empty-text {
+    font-size: 12px;
+    color: var(--text-faint);
+    line-height: 1.5;
+  }
+
+  .results-empty-hint {
+    font-size: 11px;
+    color: var(--text-faint);
+    font-family: var(--font-monospace);
+    background: var(--background-secondary);
+    padding: 4px 10px;
+    border-radius: var(--radius-sm);
+  }
+
+  /* ── Query Block ────────────────────────────────────────────────────────── */
+  .query-block {
+    border-bottom: 1px solid var(--background-modifier-border);
+  }
+
+  .query-block:last-child { border-bottom: none; }
+
+  .qb-query {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 10px 14px 6px;
+    font-size: 12px;
+  }
+
+  .qb-query-label {
+    font-size: 9px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--interactive-accent);
+    padding: 2px 6px;
+    background: var(--accent-glow);
+    border-radius: 3px;
+    flex-shrink: 0;
+    margin-top: 1px;
+  }
+
+  .qb-query-text {
+    color: var(--text-normal);
+    font-weight: 500;
+    line-height: 1.4;
+    word-break: break-word;
+  }
+
+  .qb-query-text .mention {
+    color: var(--interactive-accent);
+    font-family: var(--font-monospace);
+    font-size: 11px;
+  }
+
+  /* ── Synthesis Answer ──────────────────────────────────────────────────── */
+  .qb-answer { padding: 0 14px; margin: 6px 0 2px; }
+
+  .qb-answer-content {
+    padding: 10px 12px;
+    background: var(--background-secondary);
+    border-radius: var(--radius-md);
+    border-left: 3px solid var(--interactive-accent);
+    font-size: 12.5px;
+    line-height: 1.55;
+  }
+
+  .qb-answer-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 6px;
+    font-size: 10px;
+    color: var(--text-faint);
+  }
+
+  .qb-answer-meta .model-tag {
+    font-family: var(--font-monospace);
+    font-size: 10px;
+    padding: 1px 5px;
+    background: var(--background-modifier-border);
+    border-radius: 3px;
+  }
+
+  /* ── Source Cards ───────────────────────────────────────────────────────── */
+  .qb-sources { padding: 4px 14px 12px; }
+
+  .qb-sources-label {
+    font-size: 9px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--text-faint);
+    margin-bottom: 6px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .qb-sources-count {
+    font-family: var(--font-monospace);
+    font-size: 10px;
+    padding: 0 5px;
+    background: var(--background-modifier-border);
+    border-radius: 3px;
+    color: var(--text-muted);
+  }
+
+  .source-card {
+    display: flex;
+    flex-direction: column;
+    padding: 8px 10px;
+    margin-bottom: 4px;
+    background: var(--background-secondary);
+    border: 1px solid transparent;
+    border-radius: var(--radius-md);
+    cursor: pointer;
+    transition: all var(--t-fast);
+  }
+
+  .source-card:hover {
+    border-color: var(--background-modifier-border);
+    background: var(--background-secondary-alt);
+  }
+
+  .source-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 4px;
+  }
+
+  .source-file {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--source-accent);
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .source-file-icon { font-size: 11px; opacity: 0.6; flex-shrink: 0; }
+
+  .source-score {
+    font-family: var(--font-monospace);
+    font-size: 10px;
+    color: var(--text-faint);
+    flex-shrink: 0;
+    padding: 1px 5px;
+    border-radius: 3px;
+    background: var(--background-modifier-border);
+  }
+
+  .source-score.high { color: var(--text-success); }
+  .source-score.mid  { color: var(--text-muted); }
+  .source-score.low  { color: var(--text-faint); }
+
+  .source-section {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    margin-bottom: 4px;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .source-section-icon { font-size: 9px; opacity: 0.5; }
+
+  .source-excerpt {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    line-height: 1.45;
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  .source-tags {
+    display: flex;
+    gap: 3px;
+    margin-top: 5px;
+  }
+
+  .source-tag {
+    font-size: 9px;
+    font-weight: 600;
+    padding: 1px 5px;
+    border-radius: 100px;
+    background: var(--source-accent-dim);
+    color: var(--source-accent);
+    letter-spacing: 0.02em;
+  }
+
+  /* ═══════════════════════════════════════════════════════════════════════════
+     Sync Footer
+     ═══════════════════════════════════════════════════════════════════════════ */
+  .sync-detail {
+    padding: 0 14px;
+    border-top: 1px solid var(--background-modifier-border);
+    background: var(--background-secondary);
+    max-height: 0;
+    overflow: hidden;
+    transition: max-height 0.25s ease, padding 0.25s ease;
+  }
+
+  .sync-detail.expanded { max-height: 300px; padding: 10px 14px; }
+
+  .sync-stat-row {
+    display: flex;
+    justify-content: space-between;
+    padding: 3px 0;
+    font-size: 11px;
+  }
+
+  .sync-stat-label { color: var(--text-muted); }
+
+  .sync-stat-value {
+    font-family: var(--font-monospace);
+    font-size: 11px;
+    color: var(--text-normal);
+  }
+
+  .sync-activity-header {
+    font-size: 9px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-faint);
+    margin: 8px 0 4px;
+  }
+
+  .sync-activity-item {
+    display: flex;
+    gap: 8px;
+    font-size: 10.5px;
+    padding: 2px 0;
+    color: var(--text-muted);
+  }
+
+  .sync-activity-time {
+    font-family: var(--font-monospace);
+    font-size: 10px;
+    color: var(--text-faint);
+    flex-shrink: 0;
+  }
+
+  .sync-activity-msg.error { color: var(--text-error); }
+  .sync-activity-msg.success { color: var(--text-success); }
+
+  .sync-footer {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 14px;
+    border-top: 1px solid var(--background-modifier-border);
+    background: var(--background-secondary);
+    flex-shrink: 0;
+    font-size: 11px;
+    color: var(--text-muted);
+    cursor: pointer;
+    transition: background var(--t-fast);
+  }
+
+  .sync-footer:hover { background: var(--background-modifier-hover); }
+
+  .sync-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .sync-dot.ok { background: var(--text-success); box-shadow: 0 0 6px rgba(70, 167, 88, 0.4); }
+  .sync-dot.off { background: var(--text-faint); }
+  .sync-dot.busy { background: #e5a100; animation: sync-pulse 1.2s ease-in-out infinite; }
+
+  @keyframes sync-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+
+  .sync-text { flex: 1; }
+
+  .sync-badge {
+    font-family: var(--font-monospace);
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 100px;
+    background: rgba(229, 161, 0, 0.12);
+    color: #e5a100;
+  }
+
+  .sync-action-btn {
+    padding: 3px 10px;
+    font-size: 10px;
+    font-weight: 500;
+    border: 1px solid var(--background-modifier-border);
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+    transition: all var(--t-fast);
+  }
+
+  .sync-action-btn:hover { background: var(--background-modifier-hover); color: var(--text-normal); }
+
+  /* ═══════════════════════════════════════════════════════════════════════════
+     History Drawer
+     ═══════════════════════════════════════════════════════════════════════════ */
+  .history-drawer {
+    position: absolute;
+    top: 0; left: 0; right: 0; bottom: 0;
+    background: var(--background-primary);
+    z-index: 50;
+    display: none;
+    flex-direction: column;
+  }
+
+  .history-drawer.visible { display: flex; }
+
+  .history-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--background-modifier-border);
+  }
+
+  .history-header h3 { font-size: 13px; font-weight: 600; }
+
+  .history-list { flex: 1; overflow-y: auto; padding: 8px; }
+
+  .history-item {
+    padding: 8px 10px;
+    margin-bottom: 4px;
+    border-radius: var(--radius-md);
+    cursor: pointer;
+    transition: background var(--t-fast);
+  }
+
+  .history-item:hover { background: var(--background-modifier-hover); }
+
+  .history-item-query {
+    font-size: 12px;
+    font-weight: 500;
+    margin-bottom: 2px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .history-item-meta { font-size: 10px; color: var(--text-faint); }
+</style>
+</head>
+<body>
+
+<div class="panel">
+
+  <!-- ═══════════════════════════════════════════════════════════════════════
+       Header
+       ═══════════════════════════════════════════════════════════════════════ -->
+  <div class="panel-header">
+    <div class="panel-title">
+      <svg class="panel-title-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="6.5" cy="6.5" r="5"/><path d="M10.5 10.5L14 14"/></svg>
+      Vault Query
+    </div>
+    <div class="panel-actions">
+      <button class="panel-action-btn" title="Query history" onclick="toggleHistory()">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M3 3h10M3 6h10M3 9h7M3 12h4"/></svg>
+      </button>
+      <button class="panel-action-btn" title="Clear results" onclick="clearResults()">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+      </button>
+    </div>
+  </div>
+
+  <!-- ═══════════════════════════════════════════════════════════════════════
+       Query Input
+       ═══════════════════════════════════════════════════════════════════════ -->
+  <div class="query-area">
+    <div class="query-input-wrapper">
+      <textarea class="query-input" rows="1" placeholder="Search vault or ask a question..." id="queryInput"></textarea>
+      <button class="query-submit-btn" title="Submit" onclick="submitDemo()">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2 8h12M10 4l4 4-4 4"/></svg>
+      </button>
+    </div>
+    <div class="query-options">
+      <span class="filter-pill active" onclick="this.classList.toggle('active')">
+        bcm <span class="pill-x">&times;</span>
+      </span>
+      <span class="filter-pill" onclick="this.classList.toggle('active')">+ Filter</span>
+      <span class="mode-switch active" onclick="this.classList.toggle('active')" title="Toggle AI synthesis">
+        <span class="mode-dot"></span>
+        Synthesize
+      </span>
+    </div>
+  </div>
+
+  <!-- ═══════════════════════════════════════════════════════════════════════
+       Results
+       ═══════════════════════════════════════════════════════════════════════ -->
+  <div class="results-area" id="resultsArea">
+
+    <!-- Demo: Synthesized query -->
+    <div class="query-block">
+      <div class="qb-query">
+        <span class="qb-query-label">Q</span>
+        <span class="qb-query-text">What are the power supply requirements for the BCM module? <span class="mention">@[[BCM Hardware]]</span></span>
+      </div>
+      <div class="qb-answer">
+        <div class="qb-answer-content">
+          The BCM module requires a regulated 12V DC power supply with a minimum of 2A output. The module includes an onboard voltage regulator that steps down to 3.3V for the logic circuits. Input voltage tolerance is 10.8V&ndash;14.4V. A reverse polarity protection diode is included on the input stage.
+        </div>
+        <div class="qb-answer-meta">
+          <span class="model-tag">llama3.2:3b</span>
+          <span>4 sources &middot; 847 tokens</span>
+        </div>
+      </div>
+      <div class="qb-sources">
+        <div class="qb-sources-label">Sources <span class="qb-sources-count">4</span></div>
+        <div class="source-card">
+          <div class="source-header">
+            <span class="source-file"><span class="source-file-icon">&#9783;</span> Power.md</span>
+            <span class="source-score high">0.92</span>
+          </div>
+          <div class="source-section"><span class="source-section-icon">&sect;</span> Hardware &rsaquo; Power Supply &rsaquo; Requirements</div>
+          <div class="source-excerpt">The BCM module requires a regulated 12V DC power supply with a minimum current rating of 2 amperes. Input voltage tolerance ranges from 10.8V to 14.4V...</div>
+          <div class="source-tags"><span class="source-tag">bcm</span><span class="source-tag">hardware</span></div>
+        </div>
+        <div class="source-card">
+          <div class="source-header">
+            <span class="source-file"><span class="source-file-icon">&#9783;</span> Specifications.md</span>
+            <span class="source-score high">0.87</span>
+          </div>
+          <div class="source-section"><span class="source-section-icon">&sect;</span> BCM Module &rsaquo; Electrical Specifications</div>
+          <div class="source-excerpt">Operating voltage: 12V DC nominal. Current draw: 1.8A typical, 2.4A peak during initialization. Onboard 3.3V regulator rated at 500mA...</div>
+          <div class="source-tags"><span class="source-tag">bcm</span></div>
+        </div>
+        <div class="source-card">
+          <div class="source-header">
+            <span class="source-file"><span class="source-file-icon">&#9783;</span> Troubleshooting.md</span>
+            <span class="source-score mid">0.71</span>
+          </div>
+          <div class="source-section"><span class="source-section-icon">&sect;</span> Common Issues &rsaquo; Power Problems</div>
+          <div class="source-excerpt">If the BCM fails to initialize, verify the input voltage is within the 10.8-14.4V range. Check for voltage droop under load...</div>
+        </div>
+        <div class="source-card">
+          <div class="source-header">
+            <span class="source-file"><span class="source-file-icon">&#9634;</span> BCM_Datasheet.pdf</span>
+            <span class="source-score mid">0.64</span>
+          </div>
+          <div class="source-section"><span class="source-section-icon">p.</span> Page 12</div>
+          <div class="source-excerpt">Section 4.2 — Absolute Maximum Ratings: VIN = 16V, IOUT = 3A. Recommended operating conditions: VIN = 10.8V to 14.4V...</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Demo: Raw search (no synthesis) -->
+    <div class="query-block">
+      <div class="qb-query">
+        <span class="qb-query-label">Q</span>
+        <span class="qb-query-text">CAN bus wiring diagram</span>
+      </div>
+      <div class="qb-sources">
+        <div class="qb-sources-label">Results <span class="qb-sources-count">3</span></div>
+        <div class="source-card">
+          <div class="source-header">
+            <span class="source-file"><span class="source-file-icon">&#9783;</span> CAN_Bus.md</span>
+            <span class="source-score high">0.94</span>
+          </div>
+          <div class="source-section"><span class="source-section-icon">&sect;</span> Wiring &rsaquo; Physical Layer</div>
+          <div class="source-excerpt">The CAN bus uses a two-wire differential pair: CAN_H and CAN_L. Termination resistors of 120 ohms required at each end...</div>
+          <div class="source-tags"><span class="source-tag">bcm</span><span class="source-tag">hardware</span></div>
+        </div>
+        <div class="source-card">
+          <div class="source-header">
+            <span class="source-file"><span class="source-file-icon">&#9634;</span> Wiring_Guide.pdf</span>
+            <span class="source-score mid">0.78</span>
+          </div>
+          <div class="source-section"><span class="source-section-icon">p.</span> Pages 4-6</div>
+          <div class="source-excerpt">Figure 3.1 shows the complete CAN bus wiring topology. Use twisted pair cable with 120 ohm characteristic impedance...</div>
+        </div>
+        <div class="source-card">
+          <div class="source-header">
+            <span class="source-file"><span class="source-file-icon">&#9783;</span> Installation.md</span>
+            <span class="source-score low">0.52</span>
+          </div>
+          <div class="source-section"><span class="source-section-icon">&sect;</span> Physical Installation &rsaquo; Connections</div>
+          <div class="source-excerpt">Connect CAN_H to pin 7 and CAN_L to pin 8 on the DB9 connector. Ensure the termination jumper is set to ON...</div>
+        </div>
+      </div>
+    </div>
+
+  </div>
+
+  <!-- ═══════════════════════════════════════════════════════════════════════
+       Sync Footer
+       ═══════════════════════════════════════════════════════════════════════ -->
+  <div class="sync-detail" id="syncDetail">
+    <div class="sync-stat-row">
+      <span class="sync-stat-label">Collection</span>
+      <span class="sync-stat-value">my-vault</span>
+    </div>
+    <div class="sync-stat-row">
+      <span class="sync-stat-label">Indexed chunks</span>
+      <span class="sync-stat-value">2,847</span>
+    </div>
+    <div class="sync-stat-row">
+      <span class="sync-stat-label">Tags</span>
+      <span class="sync-stat-value">bcm, hardware, projects, reference</span>
+    </div>
+    <div class="sync-stat-row">
+      <span class="sync-stat-label">Backend</span>
+      <span class="sync-stat-value">10.10.10.136:8002</span>
+    </div>
+    <div class="sync-activity-header">Recent Activity</div>
+    <div class="sync-activity-item">
+      <span class="sync-activity-time">14:32</span>
+      <span class="sync-activity-msg success">Synced 3 modified files</span>
+    </div>
+    <div class="sync-activity-item">
+      <span class="sync-activity-time">14:20</span>
+      <span class="sync-activity-msg">Full sync completed (142 files)</span>
+    </div>
+    <div class="sync-activity-item">
+      <span class="sync-activity-time">13:55</span>
+      <span class="sync-activity-msg error">Failed to sync BCM_Datasheet.pdf</span>
+    </div>
+  </div>
+
+  <div class="sync-footer" onclick="toggleSyncDetail()">
+    <span class="sync-dot ok"></span>
+    <span class="sync-text">Synced &middot; 2,847 chunks</span>
+    <button class="sync-action-btn" onclick="event.stopPropagation()">Sync</button>
+  </div>
+
+  <!-- History Drawer -->
+  <div class="history-drawer" id="historyDrawer">
+    <div class="history-header">
+      <h3>Query History</h3>
+      <button class="panel-action-btn" onclick="toggleHistory()">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+      </button>
+    </div>
+    <div class="history-list">
+      <div class="history-item">
+        <div class="history-item-query">Power supply requirements for BCM</div>
+        <div class="history-item-meta">Today 14:35 &middot; 4 sources</div>
+      </div>
+      <div class="history-item">
+        <div class="history-item-query">CAN bus wiring diagram</div>
+        <div class="history-item-meta">Today 14:22 &middot; 3 sources</div>
+      </div>
+      <div class="history-item">
+        <div class="history-item-query">BCM firmware update procedure</div>
+        <div class="history-item-meta">Yesterday &middot; 5 sources</div>
+      </div>
+      <div class="history-item">
+        <div class="history-item-query">Troubleshooting error code E04</div>
+        <div class="history-item-meta">Feb 20 &middot; 2 sources</div>
+      </div>
+    </div>
+  </div>
+
+</div>
+
+<script>
+  function toggleHistory() { document.getElementById('historyDrawer').classList.toggle('visible'); }
+  function toggleSyncDetail() { document.getElementById('syncDetail').classList.toggle('expanded'); }
+
+  function clearResults() {
+    document.getElementById('resultsArea').innerHTML = `
+      <div class="results-empty">
+        <div class="results-empty-icon">&#x1F50D;</div>
+        <div class="results-empty-text">Search your vault documentation<br>or ask a question to get started</div>
+        <div class="results-empty-hint">@ to reference notes &middot; / for commands</div>
+      </div>`;
+  }
+
+  function submitDemo() {
+    const input = document.getElementById('queryInput');
+    const val = input.value.trim();
+    if (!val) return;
+    const area = document.getElementById('resultsArea');
+    const block = document.createElement('div');
+    block.className = 'query-block';
+    block.innerHTML = `
+      <div class="qb-query"><span class="qb-query-label">Q</span><span class="qb-query-text">${val}</span></div>
+      <div class="qb-sources"><div class="qb-sources-label">Searching...</div></div>`;
+    area.prepend(block);
+    input.value = '';
+    input.style.height = 'auto';
+    setTimeout(() => {
+      block.querySelector('.qb-sources').innerHTML = `
+        <div class="qb-sources-label">Results <span class="qb-sources-count">2</span></div>
+        <div class="source-card"><div class="source-header"><span class="source-file"><span class="source-file-icon">&#9783;</span> Example.md</span><span class="source-score mid">0.73</span></div><div class="source-excerpt">Demo result matching your query from your vault...</div></div>
+        <div class="source-card"><div class="source-header"><span class="source-file"><span class="source-file-icon">&#9783;</span> Notes.md</span><span class="source-score low">0.58</span></div><div class="source-excerpt">Another matching excerpt from vault documentation...</div></div>`;
+    }, 600);
+  }
+
+  const qi = document.getElementById('queryInput');
+  qi.addEventListener('input', function() { this.style.height = 'auto'; this.style.height = Math.min(this.scrollHeight, 80) + 'px'; });
+  qi.addEventListener('keydown', function(e) { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submitDemo(); } });
+</script>
+
+</body>
+</html>

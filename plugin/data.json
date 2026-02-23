@@ -18,12 +18,14 @@
       "tags": []
     },
     {
-      "path": "40 Knowledge Base/41 Tools/41.02 Bright Cluster Manager (BMC)/41.01 SLURM",
+      "path": "40 Knowledge Base/41 Tools/41.05 RUN.AI",
       "tags": []
     },
     {
-      "path": "40 Knowledge Base/41 Tools/41.05 RUN.AI",
-      "tags": []
+      "path": "40 Knowledge Base/45 Concepts/45.01 AI",
+      "tags": [
+        "ai"
+      ]
     }
   ],
   "excludeFolders": [],
