@@ -488,6 +488,336 @@ export class FolderListSetting {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Folder + Tag List Setting Component
+// ─────────────────────────────────────────────────────────────────────────────
+
+import type { FolderEntry } from "./settings";
+import { suggestTagFromPath } from "./sync-manager";
+
+export interface FolderTagListOptions {
+    app:           App;
+    containerEl:   HTMLElement;
+    entries:       FolderEntry[];
+    placeholder?:  string;
+    onChange:      (entries: FolderEntry[]) => void;
+}
+
+export class FolderTagListSetting {
+    private app:         App;
+    private containerEl: HTMLElement;
+    private entries:     FolderEntry[];
+    private placeholder: string;
+    private onChange:    (entries: FolderEntry[]) => void;
+    private listEl:      HTMLElement;
+    private inputEl:     HTMLInputElement;
+
+    constructor(options: FolderTagListOptions) {
+        this.app         = options.app;
+        this.containerEl = options.containerEl;
+        this.entries     = options.entries.map(e => ({ path: e.path, tags: [...e.tags] }));
+        this.placeholder = options.placeholder || "Type folder path...";
+        this.onChange    = options.onChange;
+
+        this.render();
+    }
+
+    private render(): void {
+        this.containerEl.empty();
+        this.containerEl.addClass("folder-tag-list-setting");
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Current entries list
+        // ─────────────────────────────────────────────────────────────────────
+        this.listEl = this.containerEl.createEl("div", { cls: "folder-list" });
+        this.renderEntryList();
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Add folder row
+        // ─────────────────────────────────────────────────────────────────────
+        const addRow = this.containerEl.createEl("div", { cls: "folder-add-row" });
+
+        this.inputEl = addRow.createEl("input", {
+            type:        "text",
+            placeholder: this.placeholder,
+            cls:         "folder-input",
+        });
+
+        const addBtn = addRow.createEl("button", {
+            cls:  "folder-add-btn",
+            text: "+",
+        });
+        addBtn.setAttribute("aria-label", "Add folder");
+
+        // Attach autocomplete
+        const suggest = new FolderSuggest(this.app, this.inputEl);
+        suggest.onSelect((folder) => {
+            this.addEntry(folder.path);
+        });
+
+        // Handle enter key
+        this.inputEl.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") {
+                e.preventDefault();
+                const value = this.inputEl.value.trim();
+                if (value) {
+                    this.addEntry(value);
+                }
+            }
+        });
+
+        // Handle add button click
+        addBtn.addEventListener("click", () => {
+            const value = this.inputEl.value.trim();
+            if (value) {
+                this.addEntry(value);
+            }
+        });
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Styles
+        // ─────────────────────────────────────────────────────────────────────
+        this.addStyles();
+    }
+
+    private renderEntryList(): void {
+        this.listEl.empty();
+
+        if (this.entries.length === 0) {
+            this.listEl.createEl("div", {
+                cls:  "folder-list-empty",
+                text: "(none)",
+            });
+            return;
+        }
+
+        for (let i = 0; i < this.entries.length; i++) {
+            const entry  = this.entries[i];
+            const itemEl = this.listEl.createEl("div", { cls: "folder-list-item ftl-entry" });
+
+            // ── Path ──
+            const pathEl = itemEl.createEl("span", {
+                cls:  "folder-list-path ftl-path",
+                text: entry.path,
+            });
+            pathEl.title = entry.path;
+
+            // ── Tag pills ──
+            const tagsEl = itemEl.createEl("span", { cls: "ftl-tags" });
+            for (const tag of entry.tags) {
+                const pill = tagsEl.createEl("span", {
+                    cls:  "ftl-tag-pill",
+                    text: tag,
+                });
+                pill.setAttribute("aria-label", `Remove tag: ${tag}`);
+                pill.addEventListener("click", (e) => {
+                    e.stopPropagation();
+                    this.removeTag(i, tag);
+                });
+            }
+
+            // ── Add tag button ──
+            const addTagBtn = tagsEl.createEl("button", {
+                cls:  "ftl-add-tag-btn",
+                text: "+",
+            });
+            addTagBtn.setAttribute("aria-label", "Add tag");
+            addTagBtn.addEventListener("click", (e) => {
+                e.stopPropagation();
+                this.showTagInput(tagsEl, addTagBtn, i);
+            });
+
+            // ── Remove folder button ──
+            const removeBtn = itemEl.createEl("button", {
+                cls:  "folder-remove-btn",
+                text: "\u00d7",
+            });
+            removeBtn.setAttribute("aria-label", "Remove folder");
+            removeBtn.addEventListener("click", (e) => {
+                e.stopPropagation();
+                this.removeEntry(i);
+            });
+        }
+    }
+
+    private showTagInput(tagsEl: HTMLElement, addTagBtn: HTMLElement, entryIndex: number): void {
+        // Hide the "+" button
+        addTagBtn.style.display = "none";
+
+        const inputWrapper = tagsEl.createEl("span", { cls: "ftl-tag-input-wrapper" });
+        const tagInput = inputWrapper.createEl("input", {
+            type:        "text",
+            placeholder: "tag",
+            cls:         "ftl-tag-input",
+        });
+
+        // Pre-fill with suggestion if entry has no tags
+        if (this.entries[entryIndex].tags.length === 0) {
+            const suggested = suggestTagFromPath(this.entries[entryIndex].path);
+            if (suggested) {
+                tagInput.value = suggested;
+            }
+        }
+
+        tagInput.focus();
+        tagInput.select();
+
+        const commit = () => {
+            const value = tagInput.value.trim().toLowerCase();
+            inputWrapper.remove();
+            addTagBtn.style.display = "";
+            if (value && !this.entries[entryIndex].tags.includes(value)) {
+                this.entries[entryIndex].tags.push(value);
+                this.renderEntryList();
+                this.onChange(this.entries);
+            }
+        };
+
+        const cancel = () => {
+            inputWrapper.remove();
+            addTagBtn.style.display = "";
+        };
+
+        tagInput.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") {
+                e.preventDefault();
+                commit();
+            } else if (e.key === "Escape") {
+                e.preventDefault();
+                cancel();
+            }
+        });
+
+        tagInput.addEventListener("blur", () => {
+            // Small delay to allow click events to fire first
+            setTimeout(() => {
+                if (inputWrapper.isConnected) {
+                    commit();
+                }
+            }, 100);
+        });
+    }
+
+    private addEntry(path: string): void {
+        path = path.replace(/^\/+|\/+$/g, "").trim();
+        if (!path) return;
+
+        // Don't add duplicates
+        if (this.entries.some(e => e.path === path)) {
+            this.inputEl.value = "";
+            return;
+        }
+
+        const suggested = suggestTagFromPath(path);
+        this.entries.push({
+            path,
+            tags: suggested ? [suggested] : [],
+        });
+        this.inputEl.value = "";
+        this.renderEntryList();
+        this.onChange(this.entries);
+    }
+
+    private removeEntry(index: number): void {
+        this.entries.splice(index, 1);
+        this.renderEntryList();
+        this.onChange(this.entries);
+    }
+
+    private removeTag(entryIndex: number, tag: string): void {
+        this.entries[entryIndex].tags = this.entries[entryIndex].tags.filter(t => t !== tag);
+        this.renderEntryList();
+        this.onChange(this.entries);
+    }
+
+    private addStyles(): void {
+        if (document.getElementById("folder-tag-list-styles")) {
+            return;
+        }
+
+        const style = document.createElement("style");
+        style.id = "folder-tag-list-styles";
+        style.textContent = `
+            .ftl-entry {
+                flex-wrap: wrap;
+                gap: 6px;
+            }
+
+            .ftl-path {
+                flex: 1 1 100%;
+                min-width: 0;
+                white-space: normal;
+                word-break: break-all;
+                overflow: visible;
+                text-overflow: unset;
+                font-family: var(--font-monospace);
+                font-size: 12px;
+            }
+
+            .ftl-tags {
+                display: flex;
+                align-items: center;
+                gap: 4px;
+                flex-wrap: wrap;
+                flex: 1;
+            }
+
+            .ftl-tag-pill {
+                display: inline-flex;
+                align-items: center;
+                padding: 1px 8px;
+                background: var(--interactive-accent);
+                color: var(--text-on-accent);
+                border-radius: 10px;
+                font-size: 11px;
+                cursor: pointer;
+                white-space: nowrap;
+                transition: background 0.15s;
+            }
+
+            .ftl-tag-pill:hover {
+                background: var(--text-error);
+            }
+
+            .ftl-add-tag-btn {
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                width: 20px;
+                height: 20px;
+                padding: 0;
+                border: 1px dashed var(--text-muted);
+                border-radius: 10px;
+                background: none;
+                color: var(--text-muted);
+                cursor: pointer;
+                font-size: 12px;
+                line-height: 1;
+            }
+
+            .ftl-add-tag-btn:hover {
+                border-color: var(--interactive-accent);
+                color: var(--interactive-accent);
+            }
+
+            .ftl-tag-input-wrapper {
+                display: inline-flex;
+            }
+
+            .ftl-tag-input {
+                width: 80px;
+                padding: 1px 6px;
+                border: 1px solid var(--interactive-accent);
+                border-radius: 10px;
+                background: var(--background-primary);
+                font-size: 11px;
+                outline: none;
+            }
+        `;
+        document.head.appendChild(style);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // File Suggest (Autocomplete)
 // ─────────────────────────────────────────────────────────────────────────────
 

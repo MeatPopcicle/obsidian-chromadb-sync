@@ -1,9 +1,9 @@
 // ════════════════════════════════════════════════════════════════════════════
-// ChromaDB Assistant View
-// Right sidebar panel with Search, Chat, and Sync tabs
+// Vault Query View
+// Unified query panel: semantic search + AI synthesis with source citations
 // ════════════════════════════════════════════════════════════════════════════
 
-import { ItemView, WorkspaceLeaf, Setting, TFile, TFolder, Notice, setIcon } from "obsidian";
+import { ItemView, WorkspaceLeaf, TFile, TFolder, Notice, setIcon } from "obsidian";
 import type ChromaDBSyncPlugin from "./main";
 
 export const VIEW_TYPE_CHROMADB = "chromadb-assistant-view";
@@ -12,14 +12,12 @@ export const VIEW_TYPE_CHROMADB = "chromadb-assistant-view";
 // Types
 // ─────────────────────────────────────────────────────────────────────────────
 
-type TabType = "search" | "chat" | "sync";
-
 interface SuggestionItem {
-    type:        "note" | "folder" | "command";
-    label:       string;
-    value:       string;
+    type:         "note" | "folder" | "command";
+    label:        string;
+    value:        string;
     description?: string;
-    icon?:       string;
+    icon?:        string;
 }
 
 interface SlashCommand {
@@ -29,12 +27,21 @@ interface SlashCommand {
     action:      (query: string, context: string[]) => Promise<string> | string;
 }
 
-interface ChatMessage {
-    id:        string;
-    role:      "user" | "assistant";
-    content:   string;
-    timestamp: number;
-    sources?:  Array<{ source: string; filename: string; distance: number }>;
+interface QueryBlock {
+    id:         string;
+    query:      string;
+    timestamp:  number;
+    answer?:    string;
+    model?:     string;
+    sources:    Array<{
+        source:     string;
+        filename:   string;
+        distance:   number;
+        document?:  string;
+        metadata?:  Record<string, unknown>;
+    }>;
+    error?:     string;
+    synthesized: boolean;
 }
 
 interface ActivityEntry {
@@ -71,16 +78,14 @@ interface FormattedError {
 function formatChromaError(error: Error): FormattedError {
     const msg = error.message || String(error);
 
-    // Check for "collection does not exist" error
     if (msg.includes("does not exist") || msg.includes("Collection") && msg.includes("not")) {
         return {
             isCollectionMissing: true,
             message:             "No data synced yet",
-            suggestion:          "Run 'Sync entire vault' from the command palette or Sync tab to enable search.",
+            suggestion:          "Run 'Sync entire vault' from the command palette to enable search.",
         };
     }
 
-    // Check for connection errors
     if (msg.includes("ECONNREFUSED") || msg.includes("Failed to fetch") || msg.includes("network")) {
         return {
             isCollectionMissing: false,
@@ -89,7 +94,6 @@ function formatChromaError(error: Error): FormattedError {
         };
     }
 
-    // Generic error
     return {
         isCollectionMissing: false,
         message:             msg,
@@ -101,426 +105,747 @@ function formatChromaError(error: Error): FormattedError {
 // ─────────────────────────────────────────────────────────────────────────────
 
 export class ChromaDBView extends ItemView {
-    plugin:           ChromaDBSyncPlugin;
-    activeTab:        TabType = "search";
-    contentEl:        HTMLElement;
-    inputEl:          HTMLInputElement | null = null;
-    filterInputEl:    HTMLInputElement | null = null;
-    resultsEl:        HTMLElement | null = null;
-    chatMessages:     ChatMessage[] = [];
-    synthesizeMode:   boolean = false;
-    filterTag:        string = "";
-    syncRefreshTimer: number | null = null;
+    plugin:          ChromaDBSyncPlugin;
+    contentEl:       HTMLElement;
+    queryBlocks:     QueryBlock[] = [];
+    synthesizeMode:  boolean = false;
+    filterTag:       string = "";
+
+    // DOM references
+    private inputEl:         HTMLTextAreaElement | null = null;
+    private resultsEl:       HTMLElement | null = null;
+    private suggestionEl:    HTMLElement | null = null;
+    private syncFooterEl:    HTMLElement | null = null;
+    private syncDetailEl:    HTMLElement | null = null;
+    private historyDrawerEl: HTMLElement | null = null;
 
     // Autocomplete state
-    private suggestionEl:       HTMLElement | null = null;
-    private suggestions:        SuggestionItem[] = [];
-    private selectedIndex:      number = 0;
-    private triggerStart:       number = -1;
-    private triggerType:        "@" | "/" | null = null;
-    private mentionedNotes:     string[] = [];  // Notes referenced with @
+    private suggestions:    SuggestionItem[] = [];
+    private selectedIndex:  number = 0;
+    private triggerStart:   number = -1;
+    private triggerType:    "@" | "/" | null = null;
+    private mentionedNotes: string[] = [];
+
+    // Note preview
+    private previewEl:      HTMLElement | null = null;
+    private previewTimeout: number | null = null;
+
+    // Sync state
+    private syncRefreshTimer: number | null = null;
+
+    // Cached stats
+    private cachedStats:      { chunkCount: number; folderTagCount: number } | null = null;
+    private statsLastFetched: number = 0;
+    private static STATS_CACHE_MS = 30000;
 
     // Slash commands
     private slashCommands: SlashCommand[] = [
-        { name: "summarize", description: "Summarize a note",              icon: "file-text",   action: (q) => `/summarize ${q}` },
-        { name: "explain",   description: "Explain a concept",             icon: "help-circle", action: (q) => `/explain ${q}` },
-        { name: "related",   description: "Find related notes",            icon: "git-branch",  action: (q) => `/related ${q}` },
-        { name: "ask",       description: "Ask about your vault",          icon: "message-circle", action: (q) => q },
-        { name: "search",    description: "Semantic search",               icon: "search",      action: (q) => `/search ${q}` },
-        { name: "tags",      description: "List available folder tags",    icon: "tag",         action: () => "/tags" },
-        { name: "clear",     description: "Clear chat history",            icon: "trash-2",     action: () => "/clear" },
+        { name: "summarize", description: "Summarize a note",           icon: "file-text",      action: (q) => `/summarize ${q}` },
+        { name: "explain",   description: "Explain a concept",          icon: "help-circle",    action: (q) => `/explain ${q}` },
+        { name: "related",   description: "Find related notes",         icon: "git-branch",     action: (q) => `/related ${q}` },
+        { name: "ask",       description: "Ask about your vault",       icon: "message-circle", action: (q) => q },
+        { name: "search",    description: "Semantic search",            icon: "search",         action: (q) => `/search ${q}` },
+        { name: "tags",      description: "List available folder tags", icon: "tag",            action: () => "/tags" },
+        { name: "clear",     description: "Clear query history",        icon: "trash-2",        action: () => "/clear" },
     ];
-
-    // Cached stats to avoid hammering the backend
-    private cachedStats: { chunkCount: number; folderTagCount: number } | null = null;
-    private statsLastFetched: number = 0;
-    private static STATS_CACHE_MS = 30000; // Refresh stats every 30 seconds
 
     constructor(leaf: WorkspaceLeaf, plugin: ChromaDBSyncPlugin) {
         super(leaf);
         this.plugin = plugin;
     }
 
-    getViewType(): string {
-        return VIEW_TYPE_CHROMADB;
-    }
+    getViewType(): string  { return VIEW_TYPE_CHROMADB; }
+    getDisplayText(): string { return "Vault Query"; }
+    getIcon(): string      { return "search"; }
 
-    getDisplayText(): string {
-        return "ChromaDB Assistant";
-    }
-
-    getIcon(): string {
-        return "brain";
-    }
+    // ─────────────────────────────────────────────────────────────────────────
+    // Lifecycle
+    // ─────────────────────────────────────────────────────────────────────────
 
     async onOpen(): Promise<void> {
-        // ─────────────────────────────────────────────────────────────────────
-        // Header Actions
-        // ─────────────────────────────────────────────────────────────────────
+        // Obsidian view-header action icons
         this.addAction("settings", "Settings", () => {
-            // Open plugin settings
             const setting = (this.app as any).setting;
             if (setting) {
                 setting.open();
-                setting.openTabById(this.plugin.manifest.id);
+                setting.openTabById("chromadb-sync");
             }
         });
 
         this.addAction("refresh-cw", "Refresh", () => {
-            this.renderContent();
+            this.queryBlocks = [];
+            this.renderQueryBlocks();
+            this.renderSyncFooter();
         });
 
-        // ─────────────────────────────────────────────────────────────────────
-        // Main Container
-        // ─────────────────────────────────────────────────────────────────────
         const container = this.containerEl.children[1] as HTMLElement;
         container.empty();
-        container.addClass("chromadb-view-container");
+        container.addClass("cdb-panel");
 
-        // ─────────────────────────────────────────────────────────────────────
-        // Tab Bar
-        // ─────────────────────────────────────────────────────────────────────
-        const tabBar = container.createEl("div", { cls: "chromadb-tab-bar" });
-        this.renderTabBar(tabBar);
-
-        // ─────────────────────────────────────────────────────────────────────
-        // Content Area
-        // ─────────────────────────────────────────────────────────────────────
-        this.contentEl = container.createEl("div", { cls: "chromadb-content" });
-
-        // ─────────────────────────────────────────────────────────────────────
-        // Render active tab
-        // ─────────────────────────────────────────────────────────────────────
-        this.renderContent();
-
-        // ─────────────────────────────────────────────────────────────────────
-        // Styles
-        // ─────────────────────────────────────────────────────────────────────
         this.addStyles(container);
+        this.renderPanel(container);
     }
 
     async onClose(): Promise<void> {
-        // Clear sync refresh timer
         if (this.syncRefreshTimer !== null) {
             window.clearInterval(this.syncRefreshTimer);
             this.syncRefreshTimer = null;
         }
+        this.hidePreview();
+        if (this.previewEl) {
+            this.previewEl.remove();
+            this.previewEl = null;
+        }
     }
 
-    /**
-     * Set a file as context for the chat and switch to chat tab.
-     * Called from "Ask about this note..." context menu action.
-     */
-    setContextFile(file: TFile): void {
-        // Switch to chat tab
-        this.activeTab = "chat";
-        this.renderContent();
+    // ─────────────────────────────────────────────────────────────────────────
+    // Context Menu Integration (called from main.ts)
+    // ─────────────────────────────────────────────────────────────────────────
 
-        // Add the file to mentioned notes
+    setContextFile(file: TFile): void {
         if (!this.mentionedNotes.includes(file.path)) {
             this.mentionedNotes.push(file.path);
         }
-
-        // Pre-fill the input with a reference
         if (this.inputEl) {
             this.inputEl.value = `@[[${file.basename}]] `;
             this.inputEl.focus();
         }
     }
 
-    /**
-     * Set selected text as context for the chat.
-     * Called from "Ask about selection..." editor context menu action.
-     */
     setContextText(text: string): void {
-        // Switch to chat tab
-        this.activeTab = "chat";
-        this.renderContent();
+        const truncated = text.slice(0, 500) + (text.length > 500 ? "..." : "");
 
-        // Add a message showing the context
-        const contextMsg: ChatMessage = {
-            id:        Date.now().toString(),
-            role:      "user",
-            content:   `[Selected text]:\n"${text.slice(0, 500)}${text.length > 500 ? "..." : ""}"`,
-            timestamp: Date.now(),
+        // Create a context query block immediately
+        const block: QueryBlock = {
+            id:          Date.now().toString(),
+            query:       `[Selected text]:\n"${truncated}"`,
+            timestamp:   Date.now(),
+            sources:     [],
+            synthesized: false,
         };
-        this.chatMessages.push(contextMsg);
+        this.queryBlocks.unshift(block);
+        this.renderQueryBlocks();
 
-        // Re-render to show the context
-        this.renderContent();
-
-        // Focus input for the question
         if (this.inputEl) {
             this.inputEl.placeholder = "Ask about this selection...";
             this.inputEl.focus();
         }
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // Tab Bar
-    // ─────────────────────────────────────────────────────────────────────────
+    // ═══════════════════════════════════════════════════════════════════════════
+    // Panel Layout
+    // ═══════════════════════════════════════════════════════════════════════════
 
-    private renderTabBar(tabBar: HTMLElement): void {
-        tabBar.empty();
+    private renderPanel(container: HTMLElement): void {
+        // ─────────────────────────────────────────────────────────────────────
+        // Header
+        // ─────────────────────────────────────────────────────────────────────
+        const header = container.createEl("div", { cls: "cdb-header" });
 
-        // Tab buttons container
-        const tabsContainer = tabBar.createEl("div", { cls: "chromadb-tabs-container" });
+        const titleEl = header.createEl("div", { cls: "cdb-title" });
+        const titleIcon = titleEl.createEl("span", { cls: "cdb-title-icon" });
+        setIcon(titleIcon, "search");
+        titleEl.createEl("span", { text: "Vault Query" });
 
-        const tabs: Array<{ id: TabType; label: string; icon: string }> = [
-            { id: "search", label: "Search",  icon: "search" },
-            { id: "chat",   label: "Chat",    icon: "message-circle" },
-            { id: "sync",   label: "Sync",    icon: "refresh-cw" },
-        ];
+        const actions = header.createEl("div", { cls: "cdb-header-actions" });
 
-        for (const tab of tabs) {
-            const tabBtn = tabsContainer.createEl("button", {
-                cls: `chromadb-tab ${this.activeTab === tab.id ? "active" : ""}`,
-                text: tab.label,
-            });
+        const historyBtn = actions.createEl("button", { cls: "cdb-action-btn", attr: { "aria-label": "Query history" } });
+        setIcon(historyBtn, "list");
+        historyBtn.addEventListener("click", () => this.toggleHistoryDrawer());
 
-            tabBtn.addEventListener("click", () => {
-                this.activeTab = tab.id;
-                this.renderTabBar(tabBar);
-                this.renderContent();
-            });
-        }
-
-        // Settings icon (always visible)
-        const settingsBtn = tabBar.createEl("div", { cls: "chromadb-header-settings" });
+        const settingsBtn = actions.createEl("button", { cls: "cdb-action-btn", attr: { "aria-label": "Settings" } });
         setIcon(settingsBtn, "settings");
-        settingsBtn.setAttribute("aria-label", "Open settings");
         settingsBtn.addEventListener("click", () => {
-            (this.app as any).setting.open();
-            (this.app as any).setting.openTabById("chromadb-sync");
-        });
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // Content Rendering
-    // ─────────────────────────────────────────────────────────────────────────
-
-    private renderContent(): void {
-        this.contentEl.empty();
-
-        // Clear sync refresh timer when switching away from sync tab
-        if (this.syncRefreshTimer !== null && this.activeTab !== "sync") {
-            window.clearInterval(this.syncRefreshTimer);
-            this.syncRefreshTimer = null;
-        }
-
-        switch (this.activeTab) {
-            case "search":
-                this.renderSearchTab();
-                break;
-            case "chat":
-                this.renderChatTab();
-                break;
-            case "sync":
-                this.renderSyncTab();
-                // Auto-refresh every 5 seconds (stats are cached for 30s to reduce backend load)
-                if (this.syncRefreshTimer === null) {
-                    this.syncRefreshTimer = window.setInterval(() => {
-                        if (this.activeTab === "sync") {
-                            this.renderSyncTab();
-                        }
-                    }, 5000);
-                }
-                break;
-        }
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // Search Tab
-    // ─────────────────────────────────────────────────────────────────────────
-
-    private renderSearchTab(): void {
-        const wrapper = this.contentEl.createEl("div", { cls: "chromadb-search-wrapper" });
-
-        // Results area (scrollable)
-        this.resultsEl = wrapper.createEl("div", { cls: "chromadb-results" });
-        this.resultsEl.createEl("div", {
-            cls:  "chromadb-placeholder",
-            text: "Enter a query to search your vault semantically.",
-        });
-
-        // Input area
-        const inputArea = wrapper.createEl("div", { cls: "chromadb-input-area" });
-
-        // Filter row with autocomplete
-        const filterRow = inputArea.createEl("div", { cls: "chromadb-filter-row" });
-        filterRow.createEl("span", { cls: "chromadb-filter-label", text: "Filter:" });
-
-        // Create datalist for autocomplete
-        const datalistId = "chromadb-folder-tags";
-        const datalist = filterRow.createEl("datalist", { attr: { id: datalistId } });
-
-        this.filterInputEl = filterRow.createEl("input", {
-            type:        "text",
-            placeholder: "Folder tag...",
-            cls:         "chromadb-filter-input",
-            value:       this.filterTag,
-            attr:        { list: datalistId },
-        });
-        this.filterInputEl.addEventListener("input", () => {
-            this.filterTag = this.filterInputEl?.value.trim() || "";
-        });
-
-        // Fetch folder tags for autocomplete
-        this.plugin.chromaClient.getFolderTags().then((tags) => {
-            datalist.empty();
-            for (const tag of tags) {
-                datalist.createEl("option", { value: tag });
+            const setting = (this.app as any).setting;
+            if (setting) {
+                setting.open();
+                setting.openTabById("chromadb-sync");
             }
-        }).catch(() => {
-            // Ignore errors
         });
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Query Input Area
+        // ─────────────────────────────────────────────────────────────────────
+        const queryArea = container.createEl("div", { cls: "cdb-query-area" });
+        this.renderQueryInput(queryArea);
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Results Area (scrollable)
+        // ─────────────────────────────────────────────────────────────────────
+        this.resultsEl = container.createEl("div", { cls: "cdb-results" });
+        this.renderEmptyState();
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Sync Detail (expandable, above footer)
+        // ─────────────────────────────────────────────────────────────────────
+        this.syncDetailEl = container.createEl("div", { cls: "cdb-sync-detail" });
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Sync Footer
+        // ─────────────────────────────────────────────────────────────────────
+        this.syncFooterEl = container.createEl("div", { cls: "cdb-sync-footer" });
+        this.syncFooterEl.addEventListener("click", () => this.toggleSyncDetail());
+        this.renderSyncFooter();
+
+        // Start sync footer refresh
+        this.syncRefreshTimer = window.setInterval(() => {
+            this.renderSyncFooter();
+        }, 5000);
+
+        // ─────────────────────────────────────────────────────────────────────
+        // History Drawer (overlay)
+        // ─────────────────────────────────────────────────────────────────────
+        this.historyDrawerEl = container.createEl("div", { cls: "cdb-history-drawer" });
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // Query Input
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    private renderQueryInput(container: HTMLElement): void {
+        // Input wrapper (textarea + submit button)
+        const inputWrapper = container.createEl("div", { cls: "cdb-input-wrapper" });
+
+        // Suggestion popup (positioned above input)
+        this.suggestionEl = inputWrapper.createEl("div", { cls: "cdb-suggestions hidden" });
+
+        this.inputEl = inputWrapper.createEl("textarea", {
+            cls:  "cdb-input",
+            attr: {
+                rows:        "1",
+                placeholder: "Search vault or ask a question...",
+            },
+        }) as HTMLTextAreaElement;
+
+        const submitBtn = inputWrapper.createEl("button", { cls: "cdb-submit-btn", attr: { "aria-label": "Submit query" } });
+        setIcon(submitBtn, "arrow-right");
+
+        // Auto-resize textarea
+        this.inputEl.addEventListener("input", () => {
+            if (!this.inputEl) return;
+            this.inputEl.style.height = "auto";
+            this.inputEl.style.height = Math.min(this.inputEl.scrollHeight, 80) + "px";
+        });
+
+        // Autocomplete handlers
+        this.setupAutocomplete(this.inputEl);
+
+        // Submit handlers
+        this.inputEl.addEventListener("keydown", (e) => {
+            // Let autocomplete handle navigation keys if visible
+            if (this.suggestionEl && !this.suggestionEl.hasClass("hidden")) {
+                if (["ArrowDown", "ArrowUp", "Enter", "Escape", "Tab"].includes(e.key)) {
+                    return;
+                }
+            }
+            if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                this.submitQuery();
+            }
+        });
+
+        submitBtn.addEventListener("click", () => this.submitQuery());
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Options row: filter pills + synthesis toggle
+        // ─────────────────────────────────────────────────────────────────────
+        const optionsRow = container.createEl("div", { cls: "cdb-options" });
+
+        // Filter pills container
+        const filtersEl = optionsRow.createEl("div", { cls: "cdb-filters" });
+        this.renderFilterPills(filtersEl);
 
         // Synthesis toggle
-        const toggleContainer = inputArea.createEl("div", { cls: "chromadb-toggle-row" });
-        const toggleLabel = toggleContainer.createEl("label", { cls: "chromadb-toggle-label" });
-        const toggle = toggleLabel.createEl("input", { type: "checkbox" });
-        toggle.checked = this.synthesizeMode;
-        toggle.addEventListener("change", () => {
-            this.synthesizeMode = toggle.checked;
+        const modeSwitch = optionsRow.createEl("span", {
+            cls: `cdb-mode-switch ${this.synthesizeMode ? "active" : ""}`,
         });
-        toggleLabel.appendText(" AI Synthesis");
+        const modeDot = modeSwitch.createEl("span", { cls: "cdb-mode-dot" });
+        modeSwitch.createEl("span", { text: "Synthesize" });
 
-        // Search input row
-        const inputRow = inputArea.createEl("div", { cls: "chromadb-input-row" });
-        this.inputEl = inputRow.createEl("input", {
-            type:        "text",
-            placeholder: "Search your vault...",
-            cls:         "chromadb-input",
-        });
-
-        const sendBtn = inputRow.createEl("button", {
-            cls:  "chromadb-send-btn",
-            text: "Search",
-        });
-
-        this.inputEl.addEventListener("keydown", (e) => {
-            if (e.key === "Enter") {
-                this.performSearch();
-            }
-        });
-
-        sendBtn.addEventListener("click", () => {
-            this.performSearch();
+        modeSwitch.addEventListener("click", () => {
+            this.synthesizeMode = !this.synthesizeMode;
+            modeSwitch.toggleClass("active", this.synthesizeMode);
         });
 
         this.inputEl.focus();
     }
 
-    private async performSearch(): Promise<void> {
+    private renderFilterPills(container: HTMLElement): void {
+        container.empty();
+
+        // Show active filter pill if set
+        if (this.filterTag) {
+            const activePill = container.createEl("span", { cls: "cdb-filter-pill active" });
+            activePill.createEl("span", { text: this.filterTag });
+            const closeX = activePill.createEl("span", { cls: "cdb-pill-x", text: "\u00d7" });
+            closeX.addEventListener("click", (e) => {
+                e.stopPropagation();
+                this.filterTag = "";
+                this.renderFilterPills(container);
+            });
+        }
+
+        // "+ Filter" pill to add a tag filter
+        const addPill = container.createEl("span", { cls: "cdb-filter-pill" });
+        addPill.createEl("span", { text: "+ Filter" });
+
+        addPill.addEventListener("click", () => {
+            // Replace pill with inline input
+            addPill.empty();
+            const filterInput = addPill.createEl("input", {
+                type:  "text",
+                cls:   "cdb-filter-inline",
+                attr:  { placeholder: "Tag..." },
+            });
+
+            // Fetch tags for datalist
+            const datalistId = "cdb-filter-tags-" + Date.now();
+            const datalist   = addPill.createEl("datalist", { attr: { id: datalistId } });
+            filterInput.setAttribute("list", datalistId);
+
+            this.plugin.chromaClient.getFolderTags().then((tags) => {
+                for (const tag of tags) {
+                    datalist.createEl("option", { value: tag });
+                }
+            }).catch(() => {});
+
+            filterInput.focus();
+
+            filterInput.addEventListener("keydown", (e) => {
+                if (e.key === "Enter") {
+                    const val = filterInput.value.trim();
+                    if (val) {
+                        this.filterTag = val;
+                    }
+                    this.renderFilterPills(container);
+                }
+                if (e.key === "Escape") {
+                    this.renderFilterPills(container);
+                }
+            });
+
+            filterInput.addEventListener("blur", () => {
+                const val = filterInput.value.trim();
+                if (val) {
+                    this.filterTag = val;
+                }
+                this.renderFilterPills(container);
+            });
+        });
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // Query Submission
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    private async submitQuery(): Promise<void> {
         if (!this.inputEl || !this.resultsEl) return;
 
         const query = this.inputEl.value.trim();
         if (!query) return;
 
-        this.resultsEl.empty();
-        this.resultsEl.createEl("div", {
-            cls:  "chromadb-loading",
-            text: this.synthesizeMode ? "Generating answer..." : "Searching...",
-        });
+        // Clear input
+        this.inputEl.value = "";
+        this.inputEl.style.height = "auto";
+        this.hideSuggestions();
 
+        // ─────────────────────────────────────────────────────────────────────
+        // Handle slash commands
+        // ─────────────────────────────────────────────────────────────────────
+        if (query.startsWith("/")) {
+            const handled = await this.handleSlashCommand(query);
+            if (handled) {
+                this.mentionedNotes = [];
+                return;
+            }
+        }
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Create query block
+        // ─────────────────────────────────────────────────────────────────────
+        const block: QueryBlock = {
+            id:          Date.now().toString(),
+            query:       query,
+            timestamp:   Date.now(),
+            sources:     [],
+            synthesized: this.synthesizeMode,
+        };
+        this.queryBlocks.unshift(block);
+        this.renderQueryBlocks();
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Execute query
+        // ─────────────────────────────────────────────────────────────────────
         try {
             const filterTag = this.filterTag || undefined;
 
             if (this.synthesizeMode) {
-                const model = this.plugin.settings.ollamaModel || undefined;
-                const result = await this.plugin.chromaClient.synthesize(query, 5, model, filterTag);
-                this.renderSynthesizedResult(result);
-                logActivity("query", `AI synthesis: "${query.slice(0, 30)}${query.length > 30 ? "..." : ""}"`);
+                // Build context from @mentioned notes
+                let contextQuery = query;
+                if (this.mentionedNotes.length > 0) {
+                    const noteContents: string[] = [];
+                    for (const notePath of this.mentionedNotes) {
+                        const file = this.app.vault.getAbstractFileByPath(notePath);
+                        if (file instanceof TFile) {
+                            const content = await this.app.vault.cachedRead(file);
+                            noteContents.push(`--- ${file.basename} ---\n${content.slice(0, 2000)}`);
+                        }
+                    }
+                    if (noteContents.length > 0) {
+                        contextQuery = `Context from mentioned notes:\n${noteContents.join("\n\n")}\n\nQuestion: ${query}`;
+                    }
+                }
+
+                const model  = this.plugin.settings.ollamaModel || undefined;
+                const result = await this.plugin.chromaClient.synthesize(contextQuery, 5, model, filterTag);
+
+                block.answer  = result.answer;
+                block.model   = result.model;
+                block.sources = (result.sources || []).map((s: any) => ({
+                    source:   s.source,
+                    filename: s.filename,
+                    distance: s.distance,
+                }));
+
+                logActivity("query", `Synthesis: "${query.slice(0, 30)}${query.length > 30 ? "..." : ""}"`);
             } else {
                 const results = await this.plugin.chromaClient.query(query, 10, filterTag);
-                this.renderSearchResults(results);
+
+                block.sources = results.map((r: any) => ({
+                    source:   r.metadata?.source || "Unknown",
+                    filename: (r.metadata?.source as string)?.split("/").pop() || "Unknown",
+                    distance: r.distance,
+                    document: r.document,
+                    metadata: r.metadata,
+                }));
+
                 logActivity("query", `Search: "${query.slice(0, 30)}${query.length > 30 ? "..." : ""}" (${results.length} results)`);
             }
         } catch (error) {
-            this.resultsEl.empty();
             const formatted = formatChromaError(error);
-
-            const errorContainer = this.resultsEl.createEl("div", { cls: "chromadb-error-container" });
-            errorContainer.createEl("div", {
-                cls:  formatted.isCollectionMissing ? "chromadb-warning" : "chromadb-error",
-                text: formatted.message,
-            });
+            block.error = formatted.message;
             if (formatted.suggestion) {
-                errorContainer.createEl("div", {
-                    cls:  "chromadb-suggestion",
-                    text: formatted.suggestion,
-                });
+                block.error += `\n${formatted.suggestion}`;
             }
-            logActivity("error", `Search failed: ${formatted.message}`);
+            logActivity("error", `Query failed: ${formatted.message}`);
+        }
+
+        // Clear mentioned notes
+        this.mentionedNotes = [];
+
+        // Re-render
+        this.renderQueryBlocks();
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Slash Command Handling
+    // ─────────────────────────────────────────────────────────────────────────
+
+    private async handleSlashCommand(query: string): Promise<boolean> {
+        const parts   = query.slice(1).split(/\s+/);
+        const command = parts[0].toLowerCase();
+        const args    = parts.slice(1).join(" ");
+
+        switch (command) {
+            case "clear":
+                this.queryBlocks = [];
+                this.renderEmptyState();
+                new Notice("Query history cleared");
+                return true;
+
+            case "tags": {
+                const tags    = await this.plugin.chromaClient.getFolderTags();
+                const tagList = tags.length > 0 ? tags.join(", ") : "No tags found";
+                const block: QueryBlock = {
+                    id:          Date.now().toString(),
+                    query:       "/tags",
+                    timestamp:   Date.now(),
+                    answer:      `Available tags:\n${tagList}`,
+                    sources:     [],
+                    synthesized: false,
+                };
+                this.queryBlocks.unshift(block);
+                this.renderQueryBlocks();
+                return true;
+            }
+
+            case "search": {
+                if (!args) {
+                    new Notice("Usage: /search <query>");
+                    return true;
+                }
+                // Re-enter as a regular search
+                this.synthesizeMode = false;
+                if (this.inputEl) {
+                    this.inputEl.value = args;
+                }
+                await this.submitQuery();
+                return true;
+            }
+
+            case "related": {
+                const activeFile  = this.app.workspace.getActiveFile();
+                const searchQuery = args || activeFile?.basename || "";
+                if (!searchQuery) {
+                    new Notice("No note specified and no active file");
+                    return true;
+                }
+
+                const block: QueryBlock = {
+                    id:          Date.now().toString(),
+                    query:       `/related ${searchQuery}`,
+                    timestamp:   Date.now(),
+                    sources:     [],
+                    synthesized: false,
+                };
+                this.queryBlocks.unshift(block);
+                this.renderQueryBlocks();
+
+                try {
+                    const results = await this.plugin.chromaClient.query(searchQuery, 5);
+                    block.sources = results.map((r: any) => ({
+                        source:   r.metadata?.source || "Unknown",
+                        filename: (r.metadata?.source as string)?.split("/").pop() || "Unknown",
+                        distance: r.distance,
+                        document: r.document,
+                        metadata: r.metadata,
+                    }));
+                } catch (error) {
+                    block.error = formatChromaError(error).message;
+                }
+                this.renderQueryBlocks();
+                return true;
+            }
+
+            case "summarize": {
+                if (!args && this.mentionedNotes.length === 0) {
+                    const activeFile = this.app.workspace.getActiveFile();
+                    if (!activeFile) {
+                        new Notice("No active note. Use /summarize @[[note]] to specify one.");
+                        return true;
+                    }
+                    this.mentionedNotes.push(activeFile.path);
+
+                    const block: QueryBlock = {
+                        id:          Date.now().toString(),
+                        query:       `/summarize [[${activeFile.basename}]]`,
+                        timestamp:   Date.now(),
+                        sources:     [],
+                        synthesized: true,
+                    };
+                    this.queryBlocks.unshift(block);
+                    this.renderQueryBlocks();
+
+                    try {
+                        const content = await this.app.vault.cachedRead(activeFile);
+                        const model   = this.plugin.settings.ollamaModel || undefined;
+                        const result  = await this.plugin.chromaClient.synthesize(
+                            `Please summarize the following note:\n\n${content.slice(0, 4000)}`,
+                            3,
+                            model
+                        );
+                        block.answer = result.answer;
+                        block.model  = result.model;
+                    } catch (error) {
+                        block.error = formatChromaError(error).message;
+                    }
+
+                    this.mentionedNotes = [];
+                    this.renderQueryBlocks();
+                    return true;
+                }
+                // Fall through to normal processing if args/mentions exist
+                return false;
+            }
+
+            default:
+                return false;
         }
     }
 
-    private renderSearchResults(results: any[]): void {
+    // ═══════════════════════════════════════════════════════════════════════════
+    // Query Block Rendering
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    private renderEmptyState(): void {
         if (!this.resultsEl) return;
         this.resultsEl.empty();
 
-        if (results.length === 0) {
-            this.resultsEl.createEl("div", {
-                cls:  "chromadb-placeholder",
-                text: "No results found.",
-            });
+        const empty = this.resultsEl.createEl("div", { cls: "cdb-empty" });
+        const iconEl = empty.createEl("div", { cls: "cdb-empty-icon" });
+        setIcon(iconEl, "search");
+        empty.createEl("div", {
+            cls:  "cdb-empty-text",
+            text: "Search your vault documentation\nor ask a question to get started",
+        });
+        empty.createEl("div", {
+            cls:  "cdb-empty-hint",
+            text: "@ to reference notes \u00b7 / for commands",
+        });
+    }
+
+    private renderQueryBlocks(): void {
+        if (!this.resultsEl) return;
+        this.resultsEl.empty();
+
+        if (this.queryBlocks.length === 0) {
+            this.renderEmptyState();
             return;
         }
 
-        for (const result of results) {
-            const item = this.resultsEl.createEl("div", { cls: "chromadb-result-item" });
-
-            const source   = (result.metadata?.source as string) || "Unknown";
-            const fileType = (result.metadata?.file_type as string) || "markdown";
-            const heading  = (result.metadata?.heading as string) || "";
-            const pageStart = result.metadata?.page_start as number | undefined;
-            const pageEnd   = result.metadata?.page_end as number | undefined;
-
-            // ─────────────────────────────────────────────────────────────
-            // Header row with filename and score
-            // ─────────────────────────────────────────────────────────────
-            const header = item.createEl("div", { cls: "chromadb-result-header" });
-            header.createEl("span", { cls: "chromadb-result-source", text: source.split("/").pop() });
-            header.createEl("span", {
-                cls:  "chromadb-result-score",
-                text: `${(1 - result.distance).toFixed(3)}`,
-            });
-
-            // ─────────────────────────────────────────────────────────────
-            // Section info (heading for markdown, page for PDF)
-            // ─────────────────────────────────────────────────────────────
-            if (heading) {
-                const sectionEl = item.createEl("div", { cls: "chromadb-result-section" });
-                sectionEl.createEl("span", { cls: "chromadb-section-icon", text: "§" });
-                sectionEl.createEl("span", { text: heading });
-            } else if (fileType === "pdf" && pageStart !== undefined) {
-                const pageInfo = pageStart === pageEnd
-                    ? `Page ${pageStart}`
-                    : `Pages ${pageStart}–${pageEnd}`;
-                const sectionEl = item.createEl("div", { cls: "chromadb-result-section" });
-                sectionEl.createEl("span", { cls: "chromadb-section-icon", text: "📄" });
-                sectionEl.createEl("span", { text: pageInfo });
-            }
-
-            // ─────────────────────────────────────────────────────────────
-            // Content preview
-            // ─────────────────────────────────────────────────────────────
-            const preview = result.document.substring(0, 150) + (result.document.length > 150 ? "..." : "");
-            item.createEl("div", { cls: "chromadb-result-preview", text: preview });
-
-            // ─────────────────────────────────────────────────────────────
-            // Click handler with section navigation
-            // ─────────────────────────────────────────────────────────────
-            item.addEventListener("click", async () => {
-                await this.navigateToResult(source, fileType, heading, pageStart);
-            });
+        for (const block of this.queryBlocks) {
+            this.renderQueryBlock(this.resultsEl, block);
         }
     }
 
+    private renderQueryBlock(container: HTMLElement, block: QueryBlock): void {
+        const blockEl = container.createEl("div", { cls: "cdb-query-block" });
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Query label + text
+        // ─────────────────────────────────────────────────────────────────────
+        const queryRow = blockEl.createEl("div", { cls: "cdb-qb-query" });
+        queryRow.createEl("span", { cls: "cdb-qb-label", text: "Q" });
+        const queryText = queryRow.createEl("span", { cls: "cdb-qb-text" });
+
+        // Render mentions with highlighting
+        const parts = block.query.split(/(@\[\[.*?\]\])/g);
+        for (const part of parts) {
+            if (part.match(/^@\[\[.*?\]\]$/)) {
+                queryText.createEl("span", { cls: "cdb-mention", text: part });
+            } else {
+                queryText.appendText(part);
+            }
+        }
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Error state
+        // ─────────────────────────────────────────────────────────────────────
+        if (block.error) {
+            const errorEl = blockEl.createEl("div", { cls: "cdb-qb-error" });
+            errorEl.createEl("div", { cls: "cdb-error-text", text: block.error });
+            return;
+        }
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Synthesis answer (if synthesize mode was on)
+        // ─────────────────────────────────────────────────────────────────────
+        if (block.answer) {
+            const answerWrap = blockEl.createEl("div", { cls: "cdb-qb-answer" });
+            const answerContent = answerWrap.createEl("div", { cls: "cdb-answer-content" });
+            answerContent.createEl("div", { cls: "cdb-answer-text", text: block.answer });
+
+            if (block.model || block.sources.length > 0) {
+                const meta = answerContent.createEl("div", { cls: "cdb-answer-meta" });
+                if (block.model) {
+                    meta.createEl("span", { cls: "cdb-model-tag", text: block.model });
+                }
+                if (block.sources.length > 0) {
+                    meta.createEl("span", { text: `${block.sources.length} sources` });
+                }
+            }
+        }
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Source cards
+        // ─────────────────────────────────────────────────────────────────────
+        if (block.sources.length > 0) {
+            const sourcesWrap = blockEl.createEl("div", { cls: "cdb-qb-sources" });
+
+            const sourcesLabel = sourcesWrap.createEl("div", { cls: "cdb-sources-label" });
+            sourcesLabel.createEl("span", { text: block.answer ? "Sources" : "Results" });
+            sourcesLabel.createEl("span", { cls: "cdb-sources-count", text: String(block.sources.length) });
+
+            for (const src of block.sources) {
+                this.renderSourceCard(sourcesWrap, src, block.synthesized);
+            }
+        } else if (!block.answer && !block.error) {
+            // Loading state
+            const loading = blockEl.createEl("div", { cls: "cdb-qb-sources" });
+            loading.createEl("div", { cls: "cdb-loading", text: block.synthesized ? "Generating answer..." : "Searching..." });
+        }
+    }
+
+    private renderSourceCard(
+        container:   HTMLElement,
+        src:         QueryBlock["sources"][0],
+        synthesized: boolean,
+    ): void {
+        const card = container.createEl("div", { cls: "cdb-source-card" });
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Header: filename + score
+        // ─────────────────────────────────────────────────────────────────────
+        const headerEl = card.createEl("div", { cls: "cdb-source-header" });
+
+        const fileEl = headerEl.createEl("span", { cls: "cdb-source-file" });
+        const fileType = (src.metadata?.file_type as string) || "markdown";
+        fileEl.createEl("span", {
+            cls:  "cdb-source-icon",
+            text: fileType === "pdf" ? "\u25a2" : "\u2637",
+        });
+        fileEl.createEl("span", { text: src.filename });
+
+        const score    = 1 - src.distance;
+        const scoreStr = score.toFixed(2);
+        const scoreCls = score >= 0.8 ? "high" : score >= 0.6 ? "mid" : "low";
+        headerEl.createEl("span", { cls: `cdb-source-score ${scoreCls}`, text: scoreStr });
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Section info (heading or page)
+        // ─────────────────────────────────────────────────────────────────────
+        const heading   = src.metadata?.heading as string | undefined;
+        const pageStart = src.metadata?.page_start as number | undefined;
+        const pageEnd   = src.metadata?.page_end as number | undefined;
+
+        if (heading) {
+            const sectionEl = card.createEl("div", { cls: "cdb-source-section" });
+            sectionEl.createEl("span", { cls: "cdb-section-icon", text: "\u00a7" });
+            sectionEl.createEl("span", { text: heading });
+        } else if (fileType === "pdf" && pageStart !== undefined) {
+            const pageInfo  = pageStart === pageEnd ? `Page ${pageStart}` : `Pages ${pageStart}\u2013${pageEnd}`;
+            const sectionEl = card.createEl("div", { cls: "cdb-source-section" });
+            sectionEl.createEl("span", { cls: "cdb-section-icon", text: "p." });
+            sectionEl.createEl("span", { text: pageInfo });
+        }
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Excerpt (for non-synthesized results that have document text)
+        // ─────────────────────────────────────────────────────────────────────
+        if (src.document && !synthesized) {
+            const excerpt = src.document.substring(0, 150) + (src.document.length > 150 ? "..." : "");
+            card.createEl("div", { cls: "cdb-source-excerpt", text: excerpt });
+        }
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Tags
+        // ─────────────────────────────────────────────────────────────────────
+        const folderTag = src.metadata?.folder_tag as string | undefined;
+        if (folderTag) {
+            const tagsEl = card.createEl("div", { cls: "cdb-source-tags" });
+            // Parse pipe-delimited tags: "|tag1|tag2|"
+            const tags = folderTag.split("|").filter((t) => t.trim());
+            for (const tag of tags) {
+                tagsEl.createEl("span", { cls: "cdb-source-tag", text: tag.trim() });
+            }
+        }
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Click to navigate
+        // ─────────────────────────────────────────────────────────────────────
+        card.addEventListener("click", async () => {
+            await this.navigateToResult(src.source, fileType, heading, pageStart);
+        });
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Navigation
+    // ─────────────────────────────────────────────────────────────────────────
+
     private async navigateToResult(
-        source:    string,
-        fileType:  string,
-        heading?:  string,
+        source:     string,
+        fileType:   string,
+        heading?:   string,
         pageStart?: number
     ): Promise<void> {
         const file = this.app.vault.getAbstractFileByPath(source);
@@ -530,440 +855,258 @@ export class ChromaDBView extends ItemView {
             return;
         }
 
-        // ─────────────────────────────────────────────────────────────────
-        // Navigate based on file type
-        // ─────────────────────────────────────────────────────────────────
         if (fileType === "pdf" && pageStart !== undefined) {
-            // PDF: Open with page parameter
-            // Obsidian supports opening PDFs to specific pages via subpath
             const leaf = this.app.workspace.getLeaf(false);
-            await leaf.openFile(file, {
-                eState: { page: pageStart }
-            });
+            await leaf.openFile(file, { eState: { page: pageStart } });
         } else if (heading) {
-            // Markdown: Navigate to heading using subpath
-            // Use openLinkText which handles heading navigation
-            await this.app.workspace.openLinkText(
-                `${source}#${heading}`,
-                "",
-                false
-            );
+            await this.app.workspace.openLinkText(`${source}#${heading}`, "", false);
         } else {
-            // Fallback: Just open the file
             const leaf = this.app.workspace.getLeaf(false);
             await leaf.openFile(file);
         }
     }
 
-    private renderSynthesizedResult(result: any): void {
-        if (!this.resultsEl) return;
-        this.resultsEl.empty();
+    // ═══════════════════════════════════════════════════════════════════════════
+    // Sync Footer
+    // ═══════════════════════════════════════════════════════════════════════════
 
-        // Answer box
-        const answerBox = this.resultsEl.createEl("div", { cls: "chromadb-answer-box" });
-        answerBox.createEl("div", {
-            cls:  "chromadb-answer-header",
-            text: `AI Answer (${result.model})`,
-        });
-        answerBox.createEl("div", {
-            cls:  "chromadb-answer-text",
-            text: result.answer,
-        });
+    private renderSyncFooter(): void {
+        if (!this.syncFooterEl) return;
+        this.syncFooterEl.empty();
 
-        // Sources
-        if (result.sources && result.sources.length > 0) {
-            const sourcesEl = this.resultsEl.createEl("div", { cls: "chromadb-sources" });
-            sourcesEl.createEl("div", { cls: "chromadb-sources-header", text: "Sources:" });
+        const syncEnabled = this.plugin.settings.syncEnabled;
+        const isSyncing   = this.plugin.syncManager.isCurrentlySyncing();
+        const dirtyCount  = this.plugin.syncManager.getDirtyCount();
 
-            for (const src of result.sources) {
-                const srcItem = sourcesEl.createEl("div", { cls: "chromadb-source-item" });
-                srcItem.createEl("span", { text: src.filename });
-                srcItem.createEl("span", {
-                    cls:  "chromadb-result-score",
-                    text: `${(1 - src.distance).toFixed(3)}`,
-                });
+        // Status dot
+        const dotCls = isSyncing ? "busy" : syncEnabled ? "ok" : "off";
+        this.syncFooterEl.createEl("span", { cls: `cdb-sync-dot ${dotCls}` });
 
-                srcItem.addEventListener("click", async () => {
-                    const file = this.app.vault.getAbstractFileByPath(src.source);
-                    if (file instanceof TFile) {
-                        await this.app.workspace.getLeaf(false).openFile(file);
-                    }
-                });
+        // Status text
+        let statusText = isSyncing ? "Syncing..." : syncEnabled ? "Synced" : "Sync off";
+        if (this.cachedStats && !isSyncing) {
+            statusText += ` \u00b7 ${this.cachedStats.chunkCount.toLocaleString()} chunks`;
+        }
+        this.syncFooterEl.createEl("span", { cls: "cdb-sync-text", text: statusText });
+
+        // Dirty badge
+        if (dirtyCount > 0 && !isSyncing) {
+            this.syncFooterEl.createEl("span", { cls: "cdb-sync-badge", text: String(dirtyCount) });
+        }
+
+        // Quick sync button
+        const syncBtn = this.syncFooterEl.createEl("button", { cls: "cdb-sync-action-btn", text: "Sync" });
+        syncBtn.addEventListener("click", async (e) => {
+            e.stopPropagation();
+            try {
+                if (dirtyCount > 0) {
+                    await this.plugin.runManualSync();
+                } else {
+                    await this.plugin.runFullSync();
+                }
+            } catch (err) {
+                new Notice(`Sync failed: ${err.message}`);
             }
+        });
+
+        // Refresh stats in background
+        const now          = Date.now();
+        const cacheExpired = (now - this.statsLastFetched) > ChromaDBView.STATS_CACHE_MS;
+        if (!isSyncing && cacheExpired) {
+            this.fetchStats();
         }
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-    // Chat Tab
-    // ─────────────────────────────────────────────────────────────────────────
+    private toggleSyncDetail(): void {
+        if (!this.syncDetailEl) return;
+        const isExpanded = this.syncDetailEl.hasClass("expanded");
 
-    private renderChatTab(): void {
-        const wrapper = this.contentEl.createEl("div", { cls: "chromadb-chat-wrapper" });
-
-        // Messages area (scrollable)
-        const messagesEl = wrapper.createEl("div", { cls: "chromadb-messages" });
-
-        if (this.chatMessages.length === 0) {
-            messagesEl.createEl("div", {
-                cls:  "chromadb-placeholder",
-                text: "Ask questions about your vault.\n\nTips:\n• Type @ to mention notes or folders\n• Type / for commands\n• Context is included automatically",
-            });
+        if (isExpanded) {
+            this.syncDetailEl.removeClass("expanded");
         } else {
-            for (const msg of this.chatMessages) {
-                this.renderChatMessage(messagesEl, msg);
-            }
+            this.renderSyncDetail();
+            this.syncDetailEl.addClass("expanded");
         }
-
-        // Input area (with relative positioning for autocomplete)
-        const inputArea = wrapper.createEl("div", { cls: "chromadb-input-area chromadb-input-area-chat" });
-
-        // Suggestion popup container (positioned above input)
-        this.suggestionEl = inputArea.createEl("div", { cls: "chromadb-suggestions hidden" });
-
-        const inputRow = inputArea.createEl("div", { cls: "chromadb-input-row" });
-
-        this.inputEl = inputRow.createEl("input", {
-            type:        "text",
-            placeholder: "Ask a question... (@ for notes, / for commands)",
-            cls:         "chromadb-input",
-        });
-
-        const sendBtn = inputRow.createEl("button", {
-            cls:  "chromadb-send-btn",
-            text: "Send",
-        });
-
-        // Set up autocomplete handlers
-        this.setupAutocomplete(this.inputEl);
-
-        this.inputEl.addEventListener("keydown", (e) => {
-            // Let autocomplete handle navigation keys if visible
-            if (this.suggestionEl && !this.suggestionEl.hasClass("hidden")) {
-                if (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Enter" || e.key === "Escape" || e.key === "Tab") {
-                    return; // Already handled by setupAutocomplete
-                }
-            }
-
-            if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                this.sendChatMessage(messagesEl);
-            }
-        });
-
-        sendBtn.addEventListener("click", () => {
-            this.sendChatMessage(messagesEl);
-        });
-
-        this.inputEl.focus();
-
-        // Scroll to bottom
-        messagesEl.scrollTop = messagesEl.scrollHeight;
     }
 
-    private renderChatMessage(container: HTMLElement, msg: ChatMessage): void {
-        const msgEl = container.createEl("div", {
-            cls: `chromadb-message chromadb-message-${msg.role}`,
-        });
-        msgEl.createEl("div", { cls: "chromadb-message-text", text: msg.content });
+    private renderSyncDetail(): void {
+        if (!this.syncDetailEl) return;
+        this.syncDetailEl.empty();
 
-        if (msg.sources && msg.sources.length > 0) {
-            const srcEl = msgEl.createEl("div", { cls: "chromadb-message-sources" });
-            srcEl.createEl("span", { text: "Sources: " });
-            srcEl.createEl("span", {
-                text: msg.sources.map((s) => s.filename).join(", "),
+        // ─────────────────────────────────────────────────────────────────────
+        // Stats rows
+        // ─────────────────────────────────────────────────────────────────────
+        const collectionName = this.plugin.getCollectionName();
+        const backendUrl     = this.plugin.settings.chromaDbUrl.replace(/^https?:\/\//, "");
+        const filesToSync    = this.plugin.syncManager.getFilesToSync().length;
+
+        this.createSyncStatRow(this.syncDetailEl, "Collection",    collectionName);
+        this.createSyncStatRow(this.syncDetailEl, "Backend",       backendUrl);
+        this.createSyncStatRow(this.syncDetailEl, "Tracked files", String(filesToSync));
+
+        if (this.cachedStats) {
+            this.createSyncStatRow(this.syncDetailEl, "Indexed chunks", String(this.cachedStats.chunkCount));
+            this.createSyncStatRow(this.syncDetailEl, "Tags", String(this.cachedStats.folderTagCount));
+        }
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Sync actions
+        // ─────────────────────────────────────────────────────────────────────
+        const actionsRow = this.syncDetailEl.createEl("div", { cls: "cdb-sync-actions" });
+
+        const syncModifiedBtn = actionsRow.createEl("button", { cls: "cdb-sync-detail-btn", text: "Sync Modified" });
+        syncModifiedBtn.addEventListener("click", async (e) => {
+            e.stopPropagation();
+            try { await this.plugin.runManualSync(); } catch (err) { new Notice(`Sync failed: ${err.message}`); }
+        });
+
+        const syncAllBtn = actionsRow.createEl("button", { cls: "cdb-sync-detail-btn", text: "Sync All" });
+        syncAllBtn.addEventListener("click", async (e) => {
+            e.stopPropagation();
+            try { await this.plugin.runFullSync(); } catch (err) { new Notice(`Sync failed: ${err.message}`); }
+        });
+
+        const stopBtn = actionsRow.createEl("button", { cls: "cdb-sync-detail-btn cdb-btn-warning", text: "Stop" });
+        const isSyncing = this.plugin.syncManager.isCurrentlySyncing();
+        stopBtn.disabled = !isSyncing;
+        stopBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            this.plugin.syncManager.requestCancel();
+            new Notice("Stopping sync...");
+        });
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Activity log
+        // ─────────────────────────────────────────────────────────────────────
+        if (activityLog.length > 0) {
+            this.syncDetailEl.createEl("div", { cls: "cdb-activity-header", text: "Recent Activity" });
+            for (const entry of [...activityLog].reverse().slice(0, 8)) {
+                const row  = this.syncDetailEl.createEl("div", { cls: "cdb-activity-item" });
+                const time = new Date(entry.timestamp).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+                row.createEl("span", { cls: "cdb-activity-time", text: time });
+
+                const msgCls = entry.type === "error" ? "error" : entry.type === "sync" ? "success" : "";
+                row.createEl("span", { cls: `cdb-activity-msg ${msgCls}`, text: entry.message });
+            }
+        }
+    }
+
+    private createSyncStatRow(container: HTMLElement, label: string, value: string): void {
+        const row = container.createEl("div", { cls: "cdb-sync-stat-row" });
+        row.createEl("span", { cls: "cdb-stat-label", text: label });
+        row.createEl("span", { cls: "cdb-stat-value", text: value });
+    }
+
+    private async fetchStats(): Promise<void> {
+        this.statsLastFetched = Date.now();
+        try {
+            const [chunkCount, tags] = await Promise.all([
+                this.plugin.chromaClient.getCollectionCount(),
+                this.plugin.chromaClient.getFolderTags(),
+            ]);
+            this.cachedStats = { chunkCount, folderTagCount: tags.length };
+            // Re-render footer with fresh data
+            this.renderSyncFooter();
+        } catch {
+            // Ignore
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // History Drawer
+    // ═══════════════════════════════════════════════════════════════════════════
+
+    private toggleHistoryDrawer(): void {
+        if (!this.historyDrawerEl) return;
+        const isVisible = this.historyDrawerEl.hasClass("visible");
+
+        if (isVisible) {
+            this.historyDrawerEl.removeClass("visible");
+        } else {
+            this.renderHistoryDrawer();
+            this.historyDrawerEl.addClass("visible");
+        }
+    }
+
+    private renderHistoryDrawer(): void {
+        if (!this.historyDrawerEl) return;
+        this.historyDrawerEl.empty();
+
+        // Header
+        const header = this.historyDrawerEl.createEl("div", { cls: "cdb-history-header" });
+        header.createEl("span", { cls: "cdb-history-title", text: "Query History" });
+        const closeBtn = header.createEl("button", { cls: "cdb-action-btn" });
+        setIcon(closeBtn, "x");
+        closeBtn.addEventListener("click", () => this.toggleHistoryDrawer());
+
+        // List
+        const list = this.historyDrawerEl.createEl("div", { cls: "cdb-history-list" });
+
+        if (this.queryBlocks.length === 0) {
+            list.createEl("div", { cls: "cdb-empty-text", text: "No queries yet" });
+            return;
+        }
+
+        for (const block of this.queryBlocks) {
+            const item = list.createEl("div", { cls: "cdb-history-item" });
+            item.createEl("div", { cls: "cdb-history-query", text: block.query });
+
+            const meta    = item.createEl("div", { cls: "cdb-history-meta" });
+            const timeStr = new Date(block.timestamp).toLocaleString([], {
+                month:  "short",
+                day:    "numeric",
+                hour:   "2-digit",
+                minute: "2-digit",
+            });
+            meta.appendText(`${timeStr} \u00b7 ${block.sources.length} sources`);
+
+            // Click to scroll to this block in results
+            item.addEventListener("click", () => {
+                this.toggleHistoryDrawer();
+                // Scroll to the block
+                const blockEl = this.resultsEl?.querySelector(`[data-block-id="${block.id}"]`);
+                if (blockEl) {
+                    blockEl.scrollIntoView({ behavior: "smooth" });
+                }
             });
         }
     }
 
-    private async sendChatMessage(messagesEl: HTMLElement): Promise<void> {
-        if (!this.inputEl) return;
-
-        const query = this.inputEl.value.trim();
-        if (!query) return;
-
-        // Clear input and hide suggestions
-        this.inputEl.value = "";
-        this.hideSuggestions();
-
-        // ─────────────────────────────────────────────────────────────────────
-        // Handle slash commands
-        // ─────────────────────────────────────────────────────────────────────
-        if (query.startsWith("/")) {
-            const handled = await this.handleSlashCommand(query, messagesEl);
-            if (handled) {
-                this.mentionedNotes = [];
-                return;
-            }
-        }
-
-        // Add user message
-        const userMsg: ChatMessage = {
-            id:        Date.now().toString(),
-            role:      "user",
-            content:   query,
-            timestamp: Date.now(),
-        };
-        this.chatMessages.push(userMsg);
-        this.renderChatMessage(messagesEl, userMsg);
-
-        // Show loading
-        const loadingEl = messagesEl.createEl("div", {
-            cls:  "chromadb-message chromadb-message-assistant chromadb-loading",
-            text: "Thinking...",
-        });
-        messagesEl.scrollTop = messagesEl.scrollHeight;
-
-        try {
-            const model = this.plugin.settings.ollamaModel || undefined;
-
-            // ─────────────────────────────────────────────────────────────────
-            // Build context from mentioned notes
-            // ─────────────────────────────────────────────────────────────────
-            let contextQuery = query;
-            if (this.mentionedNotes.length > 0) {
-                const noteContents: string[] = [];
-                for (const notePath of this.mentionedNotes) {
-                    const file = this.app.vault.getAbstractFileByPath(notePath);
-                    if (file instanceof TFile) {
-                        const content = await this.app.vault.cachedRead(file);
-                        noteContents.push(`--- ${file.basename} ---\n${content.slice(0, 2000)}`);
-                    }
-                }
-                if (noteContents.length > 0) {
-                    contextQuery = `Context from mentioned notes:\n${noteContents.join("\n\n")}\n\nQuestion: ${query}`;
-                }
-            }
-
-            const result = await this.plugin.chromaClient.synthesize(contextQuery, 5, model);
-
-            // Remove loading
-            loadingEl.remove();
-
-            // Add assistant message
-            const assistantMsg: ChatMessage = {
-                id:        (Date.now() + 1).toString(),
-                role:      "assistant",
-                content:   result.answer,
-                timestamp: Date.now(),
-                sources:   result.sources,
-            };
-            this.chatMessages.push(assistantMsg);
-            this.renderChatMessage(messagesEl, assistantMsg);
-        } catch (error) {
-            loadingEl.remove();
-
-            const formatted = formatChromaError(error);
-            let errorContent = formatted.message;
-            if (formatted.suggestion) {
-                errorContent += `\n\n💡 ${formatted.suggestion}`;
-            }
-
-            const errorMsg: ChatMessage = {
-                id:        (Date.now() + 1).toString(),
-                role:      "assistant",
-                content:   errorContent,
-                timestamp: Date.now(),
-            };
-            this.chatMessages.push(errorMsg);
-            this.renderChatMessage(messagesEl, errorMsg);
-        }
-
-        // Clear mentioned notes after sending
-        this.mentionedNotes = [];
-        messagesEl.scrollTop = messagesEl.scrollHeight;
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // Slash Command Handling
-    // ─────────────────────────────────────────────────────────────────────────
-
-    private async handleSlashCommand(query: string, messagesEl: HTMLElement): Promise<boolean> {
-        const parts = query.slice(1).split(/\s+/);
-        const command = parts[0].toLowerCase();
-        const args = parts.slice(1).join(" ");
-
-        switch (command) {
-            case "clear":
-                this.chatMessages = [];
-                this.renderContent();
-                new Notice("Chat history cleared");
-                return true;
-
-            case "tags": {
-                const tags = await this.plugin.chromaClient.getFolderTags();
-                const tagList = tags.length > 0 ? tags.join(", ") : "No tags found";
-                const msg: ChatMessage = {
-                    id:        Date.now().toString(),
-                    role:      "assistant",
-                    content:   `Available folder tags:\n${tagList}`,
-                    timestamp: Date.now(),
-                };
-                this.chatMessages.push(msg);
-                this.renderChatMessage(messagesEl, msg);
-                return true;
-            }
-
-            case "search": {
-                if (!args) {
-                    new Notice("Usage: /search <query>");
-                    return true;
-                }
-                // Switch to search tab and perform search
-                this.activeTab = "search";
-                this.renderContent();
-                if (this.inputEl) {
-                    this.inputEl.value = args;
-                    this.performSearch();
-                }
-                return true;
-            }
-
-            case "related": {
-                // Find related notes to the current file or specified note
-                const activeFile = this.app.workspace.getActiveFile();
-                const searchQuery = args || activeFile?.basename || "";
-                if (!searchQuery) {
-                    new Notice("No note specified and no active file");
-                    return true;
-                }
-                // Use the note name as the search query
-                const userMsg: ChatMessage = {
-                    id:        Date.now().toString(),
-                    role:      "user",
-                    content:   `/related ${searchQuery}`,
-                    timestamp: Date.now(),
-                };
-                this.chatMessages.push(userMsg);
-                this.renderChatMessage(messagesEl, userMsg);
-
-                const results = await this.plugin.chromaClient.query(searchQuery, 5);
-                const relatedList = results.map((r: any) => `• ${r.metadata?.source || "Unknown"}`).join("\n");
-                const msg: ChatMessage = {
-                    id:        (Date.now() + 1).toString(),
-                    role:      "assistant",
-                    content:   `Related notes for "${searchQuery}":\n${relatedList || "No related notes found"}`,
-                    timestamp: Date.now(),
-                };
-                this.chatMessages.push(msg);
-                this.renderChatMessage(messagesEl, msg);
-                return true;
-            }
-
-            case "summarize": {
-                // If no args and no mentions, use the active note
-                if (!args && this.mentionedNotes.length === 0) {
-                    const activeFile = this.app.workspace.getActiveFile();
-                    if (!activeFile) {
-                        new Notice("No active note. Use /summarize @[[note]] to specify one.");
-                        return true;
-                    }
-                    // Add active file to mentioned notes for context
-                    this.mentionedNotes.push(activeFile.path);
-
-                    // Show user message
-                    const userMsg: ChatMessage = {
-                        id:        Date.now().toString(),
-                        role:      "user",
-                        content:   `/summarize [[${activeFile.basename}]]`,
-                        timestamp: Date.now(),
-                    };
-                    this.chatMessages.push(userMsg);
-                    this.renderChatMessage(messagesEl, userMsg);
-
-                    // Show loading
-                    const loadingEl = messagesEl.createEl("div", {
-                        cls:  "chromadb-message chromadb-message-assistant chromadb-loading",
-                        text: "Summarizing...",
-                    });
-                    messagesEl.scrollTop = messagesEl.scrollHeight;
-
-                    // Get note content and summarize
-                    try {
-                        const content = await this.app.vault.cachedRead(activeFile);
-                        const model = this.plugin.settings.ollamaModel || undefined;
-                        const result = await this.plugin.chromaClient.synthesize(
-                            `Please summarize the following note:\n\n${content.slice(0, 4000)}`,
-                            3,
-                            model
-                        );
-
-                        loadingEl.remove();
-
-                        const msg: ChatMessage = {
-                            id:        (Date.now() + 1).toString(),
-                            role:      "assistant",
-                            content:   result.answer,
-                            timestamp: Date.now(),
-                        };
-                        this.chatMessages.push(msg);
-                        this.renderChatMessage(messagesEl, msg);
-                    } catch (error) {
-                        loadingEl.remove();
-                        const formatted = formatChromaError(error);
-                        let errorContent = formatted.message;
-                        if (formatted.suggestion) {
-                            errorContent += ` - ${formatted.suggestion}`;
-                        }
-                        new Notice(errorContent);
-                    }
-
-                    this.mentionedNotes = [];
-                    messagesEl.scrollTop = messagesEl.scrollHeight;
-                    return true;
-                }
-                // If there are mentions or args, fall through to normal processing
-                return false;
-            }
-
-            default:
-                // Unknown command - let it be processed as a regular query
-                return false;
-        }
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────
+    // ═══════════════════════════════════════════════════════════════════════════
     // Autocomplete System
-    // ─────────────────────────────────────────────────────────────────────────
+    // ═══════════════════════════════════════════════════════════════════════════
 
-    private setupAutocomplete(inputEl: HTMLInputElement): void {
+    private setupAutocomplete(inputEl: HTMLTextAreaElement): void {
         inputEl.addEventListener("input", () => this.onInputChange(inputEl));
         inputEl.addEventListener("keydown", (e) => this.onInputKeydown(e, inputEl));
         inputEl.addEventListener("blur", () => {
-            // Delay hiding to allow click events on suggestions
             setTimeout(() => this.hideSuggestions(), 150);
         });
     }
 
-    private onInputChange(inputEl: HTMLInputElement): void {
-        const value = inputEl.value;
+    private onInputChange(inputEl: HTMLTextAreaElement): void {
+        const value     = inputEl.value;
         const cursorPos = inputEl.selectionStart || 0;
-
-        // Check for trigger characters
         const beforeCursor = value.slice(0, cursorPos);
 
-        // Find the last @ or / before cursor that isn't preceded by another character
-        const atMatch = beforeCursor.match(/(^|[\s])@([^\s]*)$/);
+        const atMatch    = beforeCursor.match(/(^|[\s])@([^\s]*)$/);
         const slashMatch = beforeCursor.match(/^\/([^\s]*)$/);
 
         if (atMatch) {
-            this.triggerType = "@";
+            this.triggerType  = "@";
             this.triggerStart = beforeCursor.lastIndexOf("@");
-            const searchTerm = atMatch[2].toLowerCase();
-            this.showNoteFolderSuggestions(searchTerm);
+            this.showNoteFolderSuggestions(atMatch[2].toLowerCase());
         } else if (slashMatch) {
-            this.triggerType = "/";
+            this.triggerType  = "/";
             this.triggerStart = 0;
-            const searchTerm = slashMatch[1].toLowerCase();
-            this.showCommandSuggestions(searchTerm);
+            this.showCommandSuggestions(slashMatch[1].toLowerCase());
         } else {
             this.hideSuggestions();
         }
     }
 
-    private onInputKeydown(e: KeyboardEvent, inputEl: HTMLInputElement): void {
-        if (!this.suggestionEl || this.suggestionEl.hasClass("hidden")) {
-            return;
-        }
+    private onInputKeydown(e: KeyboardEvent, inputEl: HTMLTextAreaElement): void {
+        if (!this.suggestionEl || this.suggestionEl.hasClass("hidden")) return;
 
         switch (e.key) {
             case "ArrowDown":
@@ -971,13 +1114,11 @@ export class ChromaDBView extends ItemView {
                 this.selectedIndex = Math.min(this.selectedIndex + 1, this.suggestions.length - 1);
                 this.renderSuggestions();
                 break;
-
             case "ArrowUp":
                 e.preventDefault();
                 this.selectedIndex = Math.max(this.selectedIndex - 1, 0);
                 this.renderSuggestions();
                 break;
-
             case "Tab":
             case "Enter":
                 if (this.suggestions.length > 0) {
@@ -985,7 +1126,6 @@ export class ChromaDBView extends ItemView {
                     this.selectSuggestion(inputEl, this.suggestions[this.selectedIndex]);
                 }
                 break;
-
             case "Escape":
                 e.preventDefault();
                 this.hideSuggestions();
@@ -997,12 +1137,10 @@ export class ChromaDBView extends ItemView {
         const suggestions: SuggestionItem[] = [];
         const searchLower = searchTerm.toLowerCase();
 
-        // Get all files
         const files = this.app.vault.getFiles();
         for (const file of files) {
             if (file.extension === "md" || file.extension === "pdf") {
-                const name = file.basename.toLowerCase();
-                if (name.includes(searchLower) || searchTerm === "") {
+                if (file.basename.toLowerCase().includes(searchLower) || searchTerm === "") {
                     suggestions.push({
                         type:        "note",
                         label:       file.basename,
@@ -1015,12 +1153,10 @@ export class ChromaDBView extends ItemView {
             if (suggestions.length >= 10) break;
         }
 
-        // Get all folders
         const folders = this.app.vault.getAllLoadedFiles().filter((f): f is TFolder => f instanceof TFolder);
         for (const folder of folders) {
             if (folder.path === "/") continue;
-            const name = folder.name.toLowerCase();
-            if (name.includes(searchLower) || searchTerm === "") {
+            if (folder.name.toLowerCase().includes(searchLower) || searchTerm === "") {
                 suggestions.push({
                     type:        "folder",
                     label:       folder.name,
@@ -1032,14 +1168,13 @@ export class ChromaDBView extends ItemView {
             if (suggestions.length >= 15) break;
         }
 
-        this.suggestions = suggestions.slice(0, 10);
-        this.selectedIndex = 0;
+        this.suggestions    = suggestions.slice(0, 10);
+        this.selectedIndex  = 0;
         this.renderSuggestions();
     }
 
     private showCommandSuggestions(searchTerm: string): void {
         const searchLower = searchTerm.toLowerCase();
-
         this.suggestions = this.slashCommands
             .filter((cmd) => cmd.name.includes(searchLower) || searchTerm === "")
             .map((cmd) => ({
@@ -1049,17 +1184,12 @@ export class ChromaDBView extends ItemView {
                 description: cmd.description,
                 icon:        cmd.icon,
             }));
-
         this.selectedIndex = 0;
         this.renderSuggestions();
     }
 
-    private previewEl: HTMLElement | null = null;
-    private previewTimeout: number | null = null;
-
     private renderSuggestions(): void {
         if (!this.suggestionEl) return;
-
         this.suggestionEl.empty();
         this.hidePreview();
 
@@ -1073,35 +1203,28 @@ export class ChromaDBView extends ItemView {
         for (let i = 0; i < this.suggestions.length; i++) {
             const suggestion = this.suggestions[i];
             const item = this.suggestionEl.createEl("div", {
-                cls: `chromadb-suggestion-item ${i === this.selectedIndex ? "selected" : ""}`,
+                cls: `cdb-suggestion-item ${i === this.selectedIndex ? "selected" : ""}`,
             });
 
-            const iconEl = item.createEl("span", { cls: "chromadb-suggestion-icon" });
-            if (suggestion.icon) {
-                setIcon(iconEl, suggestion.icon);
-            }
+            const iconEl = item.createEl("span", { cls: "cdb-suggestion-icon" });
+            if (suggestion.icon) setIcon(iconEl, suggestion.icon);
 
-            const textEl = item.createEl("span", { cls: "chromadb-suggestion-text" });
-            textEl.createEl("span", { cls: "chromadb-suggestion-label", text: suggestion.label });
+            const textEl = item.createEl("span", { cls: "cdb-suggestion-text" });
+            textEl.createEl("span", { cls: "cdb-suggestion-label", text: suggestion.label });
             if (suggestion.description) {
-                textEl.createEl("span", { cls: "chromadb-suggestion-desc", text: suggestion.description });
+                textEl.createEl("span", { cls: "cdb-suggestion-desc", text: suggestion.description });
             }
 
             item.addEventListener("mousedown", (e) => {
                 e.preventDefault();
-                if (this.inputEl) {
-                    this.selectSuggestion(this.inputEl, suggestion);
-                }
+                if (this.inputEl) this.selectSuggestion(this.inputEl, suggestion);
             });
 
             item.addEventListener("mouseenter", () => {
                 this.selectedIndex = i;
-                // Don't re-render (causes flicker), just update selected class
-                this.suggestionEl?.querySelectorAll(".chromadb-suggestion-item").forEach((el, idx) => {
+                this.suggestionEl?.querySelectorAll(".cdb-suggestion-item").forEach((el, idx) => {
                     el.toggleClass("selected", idx === i);
                 });
-
-                // Show preview for notes after a short delay
                 if (suggestion.type === "note") {
                     this.schedulePreview(suggestion.value, item);
                 } else {
@@ -1109,11 +1232,49 @@ export class ChromaDBView extends ItemView {
                 }
             });
 
-            item.addEventListener("mouseleave", () => {
-                this.cancelPreview();
-            });
+            item.addEventListener("mouseleave", () => this.cancelPreview());
         }
     }
+
+    private selectSuggestion(inputEl: HTMLTextAreaElement, suggestion: SuggestionItem): void {
+        const value = inputEl.value;
+
+        if (suggestion.type === "command") {
+            inputEl.value = `/${suggestion.value} `;
+        } else {
+            const before = value.slice(0, this.triggerStart);
+            const after  = value.slice(inputEl.selectionStart || value.length);
+
+            if (suggestion.type === "note") {
+                inputEl.value = `${before}@[[${suggestion.label}]]${after}`;
+                if (!this.mentionedNotes.includes(suggestion.value)) {
+                    this.mentionedNotes.push(suggestion.value);
+                }
+            } else if (suggestion.type === "folder") {
+                inputEl.value = `${before}@{${suggestion.label}}${after}`;
+            }
+        }
+
+        this.hideSuggestions();
+        inputEl.focus();
+
+        const newPos = inputEl.value.length - (suggestion.type === "command" ? 0 : value.slice(inputEl.selectionStart || value.length).length);
+        inputEl.setSelectionRange(newPos, newPos);
+    }
+
+    private hideSuggestions(): void {
+        if (this.suggestionEl) {
+            this.suggestionEl.addClass("hidden");
+            this.suggestionEl.empty();
+        }
+        this.suggestions  = [];
+        this.triggerType   = null;
+        this.triggerStart  = -1;
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Note Preview
+    // ─────────────────────────────────────────────────────────────────────────
 
     private schedulePreview(filePath: string, anchorEl: HTMLElement): void {
         this.cancelPreview();
@@ -1137,22 +1298,22 @@ export class ChromaDBView extends ItemView {
             const content = await this.app.vault.cachedRead(file);
             const preview = content.slice(0, 500);
 
-            // Create or update preview element
             if (!this.previewEl) {
-                this.previewEl = document.body.createEl("div", { cls: "chromadb-note-preview" });
+                this.previewEl = document.body.createEl("div", { cls: "cdb-note-preview" });
             }
 
             this.previewEl.empty();
-            this.previewEl.createEl("div", { cls: "chromadb-preview-title", text: file.basename });
-            this.previewEl.createEl("div", { cls: "chromadb-preview-content", text: preview + (content.length > 500 ? "..." : "") });
+            this.previewEl.createEl("div", { cls: "cdb-preview-title", text: file.basename });
+            this.previewEl.createEl("div", {
+                cls:  "cdb-preview-content",
+                text: preview + (content.length > 500 ? "..." : ""),
+            });
 
-            // Position near the anchor
             const rect = anchorEl.getBoundingClientRect();
-            this.previewEl.style.top = `${rect.top}px`;
-            this.previewEl.style.left = `${rect.left - 320}px`;
+            this.previewEl.style.top     = `${rect.top}px`;
+            this.previewEl.style.left    = `${rect.left - 320}px`;
             this.previewEl.style.display = "block";
-
-        } catch (error) {
+        } catch {
             // Silently fail
         }
     }
@@ -1164,678 +1325,749 @@ export class ChromaDBView extends ItemView {
         }
     }
 
-    private selectSuggestion(inputEl: HTMLInputElement, suggestion: SuggestionItem): void {
-        const value = inputEl.value;
-
-        if (suggestion.type === "command") {
-            // Replace entire input with the command
-            inputEl.value = `/${suggestion.value} `;
-        } else {
-            // Replace from trigger to cursor with the mention
-            const before = value.slice(0, this.triggerStart);
-            const after = value.slice(inputEl.selectionStart || value.length);
-
-            if (suggestion.type === "note") {
-                inputEl.value = `${before}@[[${suggestion.label}]]${after}`;
-                // Track mentioned note
-                if (!this.mentionedNotes.includes(suggestion.value)) {
-                    this.mentionedNotes.push(suggestion.value);
-                }
-            } else if (suggestion.type === "folder") {
-                inputEl.value = `${before}@{${suggestion.label}}${after}`;
-            }
-        }
-
-        this.hideSuggestions();
-        inputEl.focus();
-
-        // Move cursor to end of inserted text
-        const newPos = inputEl.value.length - (suggestion.type === "command" ? 0 : value.slice(inputEl.selectionStart || value.length).length);
-        inputEl.setSelectionRange(newPos, newPos);
-    }
-
-    private hideSuggestions(): void {
-        if (this.suggestionEl) {
-            this.suggestionEl.addClass("hidden");
-            this.suggestionEl.empty();
-        }
-        this.suggestions = [];
-        this.triggerType = null;
-        this.triggerStart = -1;
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────
-    // Sync Tab
-    // ─────────────────────────────────────────────────────────────────────────
-
-    private renderSyncTab(): void {
-        // Clear and re-render just the sync content
-        this.contentEl.empty();
-
-        const wrapper = this.contentEl.createEl("div", { cls: "chromadb-sync-wrapper" });
-
-        // ─────────────────────────────────────────────────────────────────────
-        // Status section (top bar)
-        // ─────────────────────────────────────────────────────────────────────
-        const statusSection = wrapper.createEl("div", { cls: "chromadb-sync-status" });
-
-        const syncEnabled = this.plugin.settings.syncEnabled;
-        const isSyncing   = this.plugin.syncManager.isCurrentlySyncing();
-        const dirtyCount  = this.plugin.syncManager.getDirtyCount();
-
-        const statusRow = statusSection.createEl("div", { cls: "chromadb-status-row" });
-        statusRow.createEl("span", {
-            cls: `chromadb-status-dot ${isSyncing ? "syncing" : syncEnabled ? "enabled" : "disabled"}`,
-        });
-        statusRow.createEl("span", {
-            text: isSyncing
-                ? "Syncing..."
-                : syncEnabled
-                    ? "Sync enabled"
-                    : "Sync disabled",
-        });
-
-        if (dirtyCount > 0) {
-            statusSection.createEl("div", {
-                cls:  "chromadb-pending-count",
-                text: `${dirtyCount} file(s) pending sync`,
-            });
-        }
-
-        // ─────────────────────────────────────────────────────────────────────
-        // Actions section
-        // ─────────────────────────────────────────────────────────────────────
-        const actionsSection = wrapper.createEl("div", { cls: "chromadb-sync-actions" });
-
-        const syncModifiedBtn = actionsSection.createEl("button", {
-            cls:  "chromadb-action-btn",
-            text: "Sync Modified",
-        });
-        syncModifiedBtn.disabled = !syncEnabled || dirtyCount === 0 || isSyncing;
-        syncModifiedBtn.addEventListener("click", async (e) => {
-            e.preventDefault();
-            const btn = e.target as HTMLButtonElement;
-            btn.disabled = true;
-            try {
-                await this.plugin.runManualSync();
-            } catch (err) {
-                console.error("Sync modified failed:", err);
-                new Notice(`Sync failed: ${err.message}`);
-            }
-        });
-
-        const syncAllBtn = actionsSection.createEl("button", {
-            cls:  "chromadb-action-btn",
-            text: "Sync All",
-        });
-        syncAllBtn.disabled = !syncEnabled || isSyncing;
-        syncAllBtn.addEventListener("click", async (e) => {
-            e.preventDefault();
-            const btn = e.target as HTMLButtonElement;
-            btn.disabled = true;
-            try {
-                await this.plugin.runFullSync();
-            } catch (err) {
-                console.error("Sync all failed:", err);
-                new Notice(`Sync failed: ${err.message}`);
-            }
-        });
-
-        const stopBtn = actionsSection.createEl("button", {
-            cls:  "chromadb-action-btn chromadb-action-btn-warning",
-            text: "Stop Sync",
-        });
-        stopBtn.disabled = !isSyncing;
-        stopBtn.addEventListener("click", (e) => {
-            e.preventDefault();
-            this.plugin.syncManager.requestCancel();
-            new Notice("Stopping sync...");
-        });
-
-        // ─────────────────────────────────────────────────────────────────────
-        // Scrollable content area
-        // ─────────────────────────────────────────────────────────────────────
-        const scrollArea = wrapper.createEl("div", { cls: "chromadb-sync-scroll" });
-
-        // ─────────────────────────────────────────────────────────────────────
-        // Database stats section
-        // ─────────────────────────────────────────────────────────────────────
-        const dbSection = scrollArea.createEl("div", { cls: "chromadb-db-section" });
-        dbSection.createEl("div", {
-            cls:  "chromadb-section-header",
-            text: "Database",
-        });
-
-        const dbStats = dbSection.createEl("div", { cls: "chromadb-db-stats" });
-
-        // Collection name
-        this.createStatRow(dbStats, "Collection", this.plugin.getCollectionName());
-
-        // Backend URL
-        const backendUrl = this.plugin.settings.chromaDbUrl;
-        const urlDisplay = backendUrl.replace(/^https?:\/\//, "");
-        this.createStatRow(dbStats, "Backend", urlDisplay);
-
-        // Files to sync count
-        const filesToSync = this.plugin.syncManager.getFilesToSync().length;
-        this.createStatRow(dbStats, "Tracked files", String(filesToSync));
-
-        // Show cached stats immediately if available
-        if (this.cachedStats) {
-            this.createStatRow(dbStats, "Indexed chunks", String(this.cachedStats.chunkCount));
-            this.createStatRow(dbStats, "Folder tags", String(this.cachedStats.folderTagCount));
-        }
-
-        // Fetch fresh stats only if cache is stale (and not syncing)
-        const now = Date.now();
-        const cacheExpired = (now - this.statsLastFetched) > ChromaDBView.STATS_CACHE_MS;
-
-        if (!isSyncing && cacheExpired) {
-            this.fetchStats(dbStats);
-        }
-
-        // ─────────────────────────────────────────────────────────────────────
-        // Activity log section
-        // ─────────────────────────────────────────────────────────────────────
-        const activitySection = scrollArea.createEl("div", { cls: "chromadb-activity-section" });
-        activitySection.createEl("div", {
-            cls:  "chromadb-section-header",
-            text: "Recent Activity",
-        });
-
-        if (activityLog.length > 0) {
-            const activityList = activitySection.createEl("div", { cls: "chromadb-activity-list" });
-
-            for (const entry of activityLog) {
-                const entryEl = activityList.createEl("div", { cls: `chromadb-activity-entry chromadb-activity-${entry.type}` });
-
-                const timeStr = this.formatTime(entry.timestamp);
-                entryEl.createEl("span", { cls: "chromadb-activity-time", text: timeStr });
-                entryEl.createEl("span", { cls: "chromadb-activity-msg", text: entry.message });
-            }
-        } else {
-            activitySection.createEl("div", {
-                cls:  "chromadb-activity-empty",
-                text: "No recent activity",
-            });
-        }
-    }
-
-    private async fetchStats(dbStats: HTMLElement): Promise<void> {
-        this.statsLastFetched = Date.now();
-
-        try {
-            const [chunkCount, tags] = await Promise.all([
-                this.plugin.chromaClient.getCollectionCount(),
-                this.plugin.chromaClient.getFolderTags(),
-            ]);
-
-            this.cachedStats = {
-                chunkCount,
-                folderTagCount: tags.length,
-            };
-
-            // Update display if element still exists and we don't already have stats shown
-            if (dbStats.isConnected) {
-                // Remove old stat rows for chunks/tags if they exist, then add new ones
-                const existingRows = dbStats.querySelectorAll(".chromadb-stat-row");
-                let hasChunks = false;
-                let hasTags = false;
-                existingRows.forEach((row) => {
-                    const label = row.querySelector(".chromadb-stat-label")?.textContent;
-                    if (label === "Indexed chunks") hasChunks = true;
-                    if (label === "Folder tags") hasTags = true;
-                });
-
-                if (!hasChunks) {
-                    this.createStatRow(dbStats, "Indexed chunks", String(chunkCount));
-                }
-                if (!hasTags) {
-                    this.createStatRow(dbStats, "Folder tags", String(tags.length));
-                }
-            }
-        } catch {
-            // Ignore errors
-        }
-    }
-
-    private createStatRow(container: HTMLElement, label: string, value: string): void {
-        const row = container.createEl("div", { cls: "chromadb-stat-row" });
-        row.createEl("span", { cls: "chromadb-stat-label", text: label });
-        row.createEl("span", { cls: "chromadb-stat-value", text: value });
-    }
-
-    private formatTime(timestamp: number): string {
-        const date = new Date(timestamp);
-        return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────
+    // ═══════════════════════════════════════════════════════════════════════════
     // Styles
-    // ─────────────────────────────────────────────────────────────────────────
+    // ═══════════════════════════════════════════════════════════════════════════
 
     private addStyles(container: HTMLElement): void {
         const style = document.createElement("style");
         style.textContent = `
-            /* ═══════════════════════════════════════════════════════════════════════
-               ChromaDB Sync Plugin Styles
-               ═══════════════════════════════════════════════════════════════════════ */
+            /* ═══════════════════════════════════════════════════════════════════
+               ChromaDB Vault Query Panel
+               ═══════════════════════════════════════════════════════════════════ */
 
-            /* ───────────────────────────────────────────────────────────────────────
-               Container & Layout
-               ─────────────────────────────────────────────────────────────────────── */
+            /* ── Panel Shell ───────────────────────────────────────────────── */
 
-            .chromadb-view-container {
+            .cdb-panel {
                 display: flex;
                 flex-direction: column;
                 height: 100%;
                 padding: 0;
+                position: relative;
             }
 
-            .chromadb-tab-bar {
+            /* ── Header ────────────────────────────────────────────────────── */
+
+            .cdb-header {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                padding: 10px 14px;
+                border-bottom: 1px solid var(--background-modifier-border);
+                background: var(--background-secondary);
+                flex-shrink: 0;
+            }
+
+            .cdb-title {
                 display: flex;
                 align-items: center;
                 gap: 8px;
-                padding: 12px 12px 8px 12px;
-                border-bottom: 1px solid var(--background-modifier-border);
+                font-size: 13px;
+                font-weight: 600;
+                letter-spacing: 0.01em;
             }
 
-            .chromadb-tabs-container {
+            .cdb-title-icon {
                 display: flex;
-                flex: 1;
+                width: 16px;
+                height: 16px;
+                color: var(--text-muted);
+            }
+
+            .cdb-title-icon svg {
+                width: 16px;
+                height: 16px;
+            }
+
+            .cdb-header-actions {
+                display: flex;
                 gap: 4px;
             }
 
-            .chromadb-tab {
-                flex: 1;
-                padding: 6px 12px;
-                border: 1px solid var(--background-modifier-border);
-                border-radius: var(--radius-s);
-                background: var(--background-secondary);
-                color: var(--text-muted);
-                cursor: pointer;
-                font-size: 0.85em;
-                font-weight: 500;
-                transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
-            }
-
-            .chromadb-tab:hover {
-                background: var(--background-modifier-hover);
-                border-color: var(--background-modifier-border-hover);
-                color: var(--text-normal);
-            }
-
-            .chromadb-tab.active {
-                background: var(--interactive-accent);
-                border-color: var(--interactive-accent);
-                color: var(--text-on-accent);
-            }
-
-            .chromadb-header-settings {
+            .cdb-action-btn {
                 display: flex;
                 align-items: center;
                 justify-content: center;
                 width: 28px;
                 height: 28px;
-                border-radius: var(--radius-s);
+                border: none;
+                border-radius: 4px;
+                background: transparent;
                 color: var(--text-muted);
                 cursor: pointer;
-                transition: background 0.15s ease, color 0.15s ease;
+                transition: background 0.12s ease, color 0.12s ease;
             }
 
-            .chromadb-header-settings:hover {
+            .cdb-action-btn:hover {
                 background: var(--background-modifier-hover);
                 color: var(--text-normal);
             }
 
-            .chromadb-content {
+            .cdb-action-btn .svg-icon,
+            .cdb-action-btn svg {
+                width: 18px !important;
+                height: 18px !important;
+                stroke-width: 1.5;
+            }
+
+            /* ── Query Input Area ──────────────────────────────────────────── */
+
+            .cdb-query-area {
+                padding: 12px 14px;
+                border-bottom: 1px solid var(--background-modifier-border);
+                flex-shrink: 0;
+            }
+
+            .cdb-input-wrapper {
+                position: relative;
+                display: flex;
+                align-items: flex-start;
+                background: var(--background-secondary);
+                border: 1px solid var(--background-modifier-border);
+                border-radius: 6px;
+                transition: border-color 0.12s ease, box-shadow 0.12s ease;
+                overflow: visible;
+            }
+
+            .cdb-input-wrapper:focus-within {
+                border-color: var(--interactive-accent);
+                box-shadow: 0 0 0 2px rgba(124, 92, 191, 0.12);
+            }
+
+            .cdb-input {
                 flex: 1;
+                padding: 9px 12px;
+                border: none;
+                background: transparent;
+                color: var(--text-normal);
+                font-size: 13px;
+                font-family: inherit;
+                outline: none;
+                resize: none;
+                min-height: 36px;
+                max-height: 80px;
+                line-height: 1.4;
+            }
+
+            .cdb-input::placeholder { color: var(--text-faint); }
+
+            .cdb-submit-btn {
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                padding: 0 12px;
+                align-self: stretch;
+                border: none;
+                background: transparent;
+                color: var(--text-muted);
+                cursor: pointer;
+                transition: color 0.12s ease, background 0.12s ease;
+            }
+
+            .cdb-submit-btn:hover {
+                color: var(--interactive-accent);
+                background: rgba(124, 92, 191, 0.08);
+            }
+
+            .cdb-submit-btn svg {
+                width: 14px;
+                height: 14px;
+            }
+
+            /* ── Options Row ───────────────────────────────────────────────── */
+
+            .cdb-options {
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                margin-top: 8px;
+            }
+
+            .cdb-filters {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 4px;
+            }
+
+            .cdb-filter-pill {
+                display: inline-flex;
+                align-items: center;
+                gap: 4px;
+                padding: 3px 8px;
+                font-size: 11px;
+                color: var(--text-muted);
+                background: var(--background-secondary);
+                border: 1px solid var(--background-modifier-border);
+                border-radius: 100px;
+                cursor: pointer;
+                transition: all 0.12s ease;
+                white-space: nowrap;
+            }
+
+            .cdb-filter-pill:hover {
+                border-color: var(--text-faint);
+                color: var(--text-normal);
+            }
+
+            .cdb-filter-pill.active {
+                background: rgba(124, 92, 191, 0.12);
+                border-color: var(--interactive-accent);
+                color: var(--interactive-accent);
+            }
+
+            .cdb-pill-x {
+                font-size: 12px;
+                margin-left: 2px;
+                opacity: 0.6;
+                cursor: pointer;
+            }
+
+            .cdb-pill-x:hover { opacity: 1; color: var(--text-error); }
+
+            .cdb-filter-inline {
+                width: 60px;
+                padding: 0 4px;
+                border: none;
+                background: transparent;
+                color: var(--text-normal);
+                font-size: 11px;
+                outline: none;
+            }
+
+            .cdb-mode-switch {
+                display: flex;
+                align-items: center;
+                gap: 5px;
+                margin-left: auto;
+                font-size: 11px;
+                color: var(--text-muted);
+                cursor: pointer;
+                user-select: none;
+                transition: color 0.12s ease;
+            }
+
+            .cdb-mode-switch:hover { color: var(--text-normal); }
+            .cdb-mode-switch.active { color: var(--interactive-accent); }
+
+            .cdb-mode-dot {
+                width: 7px;
+                height: 7px;
+                border-radius: 50%;
+                border: 1.5px solid var(--text-faint);
+                transition: all 0.12s ease;
+            }
+
+            .cdb-mode-switch.active .cdb-mode-dot {
+                background: var(--interactive-accent);
+                border-color: var(--interactive-accent);
+                box-shadow: 0 0 6px rgba(124, 92, 191, 0.4);
+            }
+
+            /* ── Results Area ──────────────────────────────────────────────── */
+
+            .cdb-results {
+                flex: 1;
+                overflow-y: auto;
+            }
+
+            .cdb-results::-webkit-scrollbar { width: 6px; }
+            .cdb-results::-webkit-scrollbar-thumb {
+                background: var(--background-modifier-border);
+                border-radius: 3px;
+            }
+
+            /* ── Empty State ───────────────────────────────────────────────── */
+
+            .cdb-empty {
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                justify-content: center;
+                padding: 60px 30px;
+                text-align: center;
+                gap: 12px;
+            }
+
+            .cdb-empty-icon {
+                color: var(--text-faint);
+                opacity: 0.3;
+            }
+
+            .cdb-empty-icon svg {
+                width: 32px;
+                height: 32px;
+            }
+
+            .cdb-empty-text {
+                font-size: 12px;
+                color: var(--text-faint);
+                line-height: 1.5;
+                white-space: pre-line;
+            }
+
+            .cdb-empty-hint {
+                font-size: 11px;
+                color: var(--text-faint);
+                font-family: var(--font-monospace);
+                background: var(--background-secondary);
+                padding: 4px 10px;
+                border-radius: 4px;
+            }
+
+            /* ── Query Block ───────────────────────────────────────────────── */
+
+            .cdb-query-block {
+                border-bottom: 1px solid var(--background-modifier-border);
+            }
+
+            .cdb-query-block:last-child { border-bottom: none; }
+
+            .cdb-qb-query {
+                display: flex;
+                align-items: flex-start;
+                gap: 8px;
+                padding: 10px 14px 6px;
+                font-size: 12px;
+            }
+
+            .cdb-qb-label {
+                font-size: 9px;
+                font-weight: 700;
+                text-transform: uppercase;
+                letter-spacing: 0.08em;
+                color: var(--interactive-accent);
+                padding: 2px 6px;
+                background: rgba(124, 92, 191, 0.12);
+                border-radius: 3px;
+                flex-shrink: 0;
+                margin-top: 1px;
+            }
+
+            .cdb-qb-text {
+                color: var(--text-normal);
+                font-weight: 500;
+                line-height: 1.4;
+                word-break: break-word;
+            }
+
+            .cdb-mention {
+                color: var(--interactive-accent);
+                font-family: var(--font-monospace);
+                font-size: 11px;
+            }
+
+            /* ── Error ─────────────────────────────────────────────────────── */
+
+            .cdb-qb-error {
+                padding: 6px 14px 12px;
+            }
+
+            .cdb-error-text {
+                padding: 10px 12px;
+                background: var(--background-secondary);
+                border-radius: 6px;
+                border-left: 3px solid var(--text-error);
+                font-size: 12px;
+                color: var(--text-error);
+                white-space: pre-line;
+                line-height: 1.45;
+            }
+
+            /* ── Synthesis Answer ──────────────────────────────────────────── */
+
+            .cdb-qb-answer { padding: 0 14px; margin: 6px 0 2px; }
+
+            .cdb-answer-content {
+                padding: 10px 12px;
+                background: var(--background-secondary);
+                border-radius: 6px;
+                border-left: 3px solid var(--interactive-accent);
+            }
+
+            .cdb-answer-text {
+                font-size: 12.5px;
+                line-height: 1.55;
+                white-space: pre-wrap;
+            }
+
+            .cdb-answer-meta {
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                margin-top: 6px;
+                font-size: 10px;
+                color: var(--text-faint);
+            }
+
+            .cdb-model-tag {
+                font-family: var(--font-monospace);
+                font-size: 10px;
+                padding: 1px 5px;
+                background: var(--background-modifier-border);
+                border-radius: 3px;
+            }
+
+            /* ── Source Cards ──────────────────────────────────────────────── */
+
+            .cdb-qb-sources { padding: 4px 14px 12px; }
+
+            .cdb-sources-label {
+                font-size: 9px;
+                font-weight: 700;
+                text-transform: uppercase;
+                letter-spacing: 0.08em;
+                color: var(--text-faint);
+                margin-bottom: 6px;
+                display: flex;
+                align-items: center;
+                gap: 6px;
+            }
+
+            .cdb-sources-count {
+                font-family: var(--font-monospace);
+                font-size: 10px;
+                padding: 0 5px;
+                background: var(--background-modifier-border);
+                border-radius: 3px;
+                color: var(--text-muted);
+            }
+
+            .cdb-source-card {
+                display: flex;
+                flex-direction: column;
+                padding: 8px 10px;
+                margin-bottom: 4px;
+                background: var(--background-secondary);
+                border: 1px solid transparent;
+                border-radius: 6px;
+                cursor: pointer;
+                transition: all 0.12s ease;
+            }
+
+            .cdb-source-card:hover {
+                border-color: var(--background-modifier-border);
+                background: var(--background-secondary-alt, var(--background-modifier-hover));
+            }
+
+            .cdb-source-header {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 8px;
+                margin-bottom: 4px;
+            }
+
+            .cdb-source-file {
+                display: flex;
+                align-items: center;
+                gap: 5px;
+                font-size: 12px;
+                font-weight: 500;
+                color: var(--text-accent);
+                min-width: 0;
                 overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+
+            .cdb-source-icon { font-size: 11px; opacity: 0.6; flex-shrink: 0; }
+
+            .cdb-source-score {
+                font-family: var(--font-monospace);
+                font-size: 10px;
+                color: var(--text-faint);
+                flex-shrink: 0;
+                padding: 1px 5px;
+                border-radius: 3px;
+                background: var(--background-modifier-border);
+            }
+
+            .cdb-source-score.high { color: var(--text-success); }
+            .cdb-source-score.mid  { color: var(--text-muted); }
+            .cdb-source-score.low  { color: var(--text-faint); }
+
+            .cdb-source-section {
+                font-size: 10.5px;
+                color: var(--text-muted);
+                margin-bottom: 4px;
                 display: flex;
+                align-items: center;
+                gap: 4px;
+            }
+
+            .cdb-section-icon { font-size: 9px; opacity: 0.5; }
+
+            .cdb-source-excerpt {
+                font-size: 11.5px;
+                color: var(--text-muted);
+                line-height: 1.45;
+                display: -webkit-box;
+                -webkit-line-clamp: 3;
+                -webkit-box-orient: vertical;
+                overflow: hidden;
+            }
+
+            .cdb-source-tags {
+                display: flex;
+                gap: 3px;
+                margin-top: 5px;
+            }
+
+            .cdb-source-tag {
+                font-size: 9px;
+                font-weight: 600;
+                padding: 1px 5px;
+                border-radius: 100px;
+                background: rgba(85, 170, 153, 0.1);
+                color: #5a9;
+                letter-spacing: 0.02em;
+            }
+
+            /* ── Loading ───────────────────────────────────────────────────── */
+
+            .cdb-loading {
+                color: var(--text-muted);
+                font-style: italic;
+                font-size: 12px;
+                padding: 4px 0;
+            }
+
+            /* ── Sync Footer ───────────────────────────────────────────────── */
+
+            .cdb-sync-footer {
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                padding: 8px 14px;
+                border-top: 1px solid var(--background-modifier-border);
+                background: var(--background-secondary);
+                flex-shrink: 0;
+                font-size: 11px;
+                color: var(--text-muted);
+                cursor: pointer;
+                transition: background 0.12s ease;
+            }
+
+            .cdb-sync-footer:hover { background: var(--background-modifier-hover); }
+
+            .cdb-sync-dot {
+                width: 7px;
+                height: 7px;
+                border-radius: 50%;
+                flex-shrink: 0;
+            }
+
+            .cdb-sync-dot.ok {
+                background: var(--text-success);
+                box-shadow: 0 0 6px rgba(70, 167, 88, 0.4);
+            }
+
+            .cdb-sync-dot.off  { background: var(--text-faint); }
+
+            .cdb-sync-dot.busy {
+                background: #e5a100;
+                animation: cdb-pulse 1.2s ease-in-out infinite;
+            }
+
+            @keyframes cdb-pulse {
+                0%, 100% { opacity: 1; }
+                50%      { opacity: 0.35; }
+            }
+
+            .cdb-sync-text { flex: 1; }
+
+            .cdb-sync-badge {
+                font-family: var(--font-monospace);
+                font-size: 10px;
+                padding: 1px 6px;
+                border-radius: 100px;
+                background: rgba(229, 161, 0, 0.12);
+                color: #e5a100;
+            }
+
+            .cdb-sync-action-btn {
+                padding: 3px 10px;
+                font-size: 10px;
+                font-weight: 500;
+                border: 1px solid var(--background-modifier-border);
+                border-radius: 4px;
+                background: transparent;
+                color: var(--text-muted);
+                cursor: pointer;
+                transition: all 0.12s ease;
+            }
+
+            .cdb-sync-action-btn:hover {
+                background: var(--background-modifier-hover);
+                color: var(--text-normal);
+            }
+
+            /* ── Sync Detail (expandable) ──────────────────────────────────── */
+
+            .cdb-sync-detail {
+                padding: 0 14px;
+                border-top: 1px solid var(--background-modifier-border);
+                background: var(--background-secondary);
+                max-height: 0;
+                overflow: hidden;
+                transition: max-height 0.25s ease, padding 0.25s ease;
+            }
+
+            .cdb-sync-detail.expanded {
+                max-height: 400px;
+                padding: 10px 14px;
+            }
+
+            .cdb-sync-stat-row {
+                display: flex;
+                justify-content: space-between;
+                padding: 3px 0;
+                font-size: 11px;
+            }
+
+            .cdb-stat-label { color: var(--text-muted); }
+
+            .cdb-stat-value {
+                font-family: var(--font-monospace);
+                font-size: 11px;
+                color: var(--text-normal);
+            }
+
+            .cdb-sync-actions {
+                display: flex;
+                gap: 6px;
+                margin-top: 8px;
+            }
+
+            .cdb-sync-detail-btn {
+                flex: 1;
+                padding: 5px 8px;
+                font-size: 10px;
+                font-weight: 500;
+                border: 1px solid var(--background-modifier-border);
+                border-radius: 4px;
+                background: transparent;
+                color: var(--text-muted);
+                cursor: pointer;
+                transition: all 0.12s ease;
+            }
+
+            .cdb-sync-detail-btn:hover:not(:disabled) {
+                background: var(--background-modifier-hover);
+                color: var(--text-normal);
+            }
+
+            .cdb-sync-detail-btn:disabled {
+                opacity: 0.4;
+                cursor: not-allowed;
+            }
+
+            .cdb-btn-warning { color: var(--text-error); border-color: var(--text-error); }
+
+            .cdb-activity-header {
+                font-size: 9px;
+                font-weight: 700;
+                text-transform: uppercase;
+                letter-spacing: 0.06em;
+                color: var(--text-faint);
+                margin: 10px 0 4px;
+            }
+
+            .cdb-activity-item {
+                display: flex;
+                gap: 8px;
+                font-size: 10.5px;
+                padding: 2px 0;
+                color: var(--text-muted);
+            }
+
+            .cdb-activity-time {
+                font-family: var(--font-monospace);
+                font-size: 10px;
+                color: var(--text-faint);
+                flex-shrink: 0;
+            }
+
+            .cdb-activity-msg { flex: 1; }
+            .cdb-activity-msg.error   { color: var(--text-error); }
+            .cdb-activity-msg.success { color: var(--text-success); }
+
+            /* ── History Drawer ─────────────────────────────────────────────── */
+
+            .cdb-history-drawer {
+                position: absolute;
+                top: 0; left: 0; right: 0; bottom: 0;
+                background: var(--background-primary);
+                z-index: 50;
+                display: none;
                 flex-direction: column;
             }
 
-            /* ───────────────────────────────────────────────────────────────────────
-               Search & Chat Wrappers
-               ─────────────────────────────────────────────────────────────────────── */
+            .cdb-history-drawer.visible { display: flex; }
 
-            .chromadb-search-wrapper,
-            .chromadb-chat-wrapper {
+            .cdb-history-header {
                 display: flex;
-                flex-direction: column;
-                height: 100%;
+                align-items: center;
+                justify-content: space-between;
+                padding: 10px 14px;
+                border-bottom: 1px solid var(--background-modifier-border);
             }
 
-            .chromadb-results,
-            .chromadb-messages {
+            .cdb-history-title {
+                font-size: 13px;
+                font-weight: 600;
+            }
+
+            .cdb-history-list {
                 flex: 1;
                 overflow-y: auto;
                 padding: 8px;
             }
 
-            /* ───────────────────────────────────────────────────────────────────────
-               Input Area
-               ─────────────────────────────────────────────────────────────────────── */
-
-            .chromadb-input-area {
-                padding: 12px;
-                border-top: 1px solid var(--background-modifier-border);
-                background: var(--background-primary);
+            .cdb-history-item {
+                padding: 8px 10px;
+                margin-bottom: 4px;
+                border-radius: 6px;
+                cursor: pointer;
+                transition: background 0.12s ease;
             }
 
-            .chromadb-filter-row {
-                display: flex;
-                align-items: center;
-                gap: 8px;
-                margin-bottom: 8px;
-            }
+            .cdb-history-item:hover { background: var(--background-modifier-hover); }
 
-            .chromadb-filter-label {
-                font-size: 0.85em;
-                color: var(--text-muted);
+            .cdb-history-query {
+                font-size: 12px;
+                font-weight: 500;
+                margin-bottom: 2px;
+                overflow: hidden;
+                text-overflow: ellipsis;
                 white-space: nowrap;
             }
 
-            .chromadb-filter-input {
-                flex: 1;
-                padding: 6px 8px;
-                border: 1px solid var(--background-modifier-border);
-                border-radius: var(--radius-s);
-                background: var(--background-primary);
-                font-size: 0.85em;
-                transition: border-color 0.15s ease;
+            .cdb-history-meta {
+                font-size: 10px;
+                color: var(--text-faint);
             }
 
-            .chromadb-filter-input:focus {
-                border-color: var(--interactive-accent);
-                outline: none;
-            }
+            /* ── Autocomplete Suggestions ──────────────────────────────────── */
 
-            .chromadb-toggle-row {
-                display: flex;
-                align-items: center;
-                gap: 6px;
-                margin-bottom: 8px;
-                padding: 4px 0;
-            }
-
-            .chromadb-toggle-label {
-                display: flex;
-                align-items: center;
-                gap: 6px;
-                cursor: pointer;
-                font-size: 0.85em;
-                color: var(--text-muted);
-            }
-
-            .chromadb-input-row {
-                display: flex;
-                gap: 8px;
-            }
-
-            .chromadb-input {
-                flex: 1;
-                padding: 8px 10px;
-                border: 1px solid var(--background-modifier-border);
-                border-radius: var(--radius-s);
-                background: var(--background-primary);
-                font-size: 0.9em;
-                transition: border-color 0.15s ease;
-            }
-
-            .chromadb-input:focus {
-                border-color: var(--interactive-accent);
-                outline: none;
-            }
-
-            .chromadb-send-btn {
-                display: flex;
-                align-items: center;
-                justify-content: center;
-                gap: 6px;
-                padding: 8px 16px;
-                border: none;
-                border-radius: var(--radius-s);
-                background: var(--interactive-accent);
-                color: var(--text-on-accent);
-                font-size: 0.9em;
-                font-weight: 500;
-                cursor: pointer;
-                transition: background 0.15s ease;
-            }
-
-            .chromadb-send-btn:hover {
-                background: var(--interactive-accent-hover);
-            }
-
-            /* ───────────────────────────────────────────────────────────────────────
-               Placeholder & States
-               ─────────────────────────────────────────────────────────────────────── */
-
-            .chromadb-placeholder {
-                display: flex;
-                flex-direction: column;
-                align-items: center;
-                justify-content: center;
-                gap: 8px;
-                padding: 40px 20px;
-                color: var(--text-muted);
-                font-size: 0.9em;
-                flex: 1;
-            }
-
-            .chromadb-loading {
-                color: var(--text-muted);
-                font-style: italic;
-                font-size: 0.85em;
-            }
-
-            .chromadb-error {
-                color: var(--text-error);
-                padding: 12px;
-                font-size: 0.85em;
-            }
-
-            .chromadb-error-container {
-                padding: 16px;
-                background: var(--background-secondary);
-                border-radius: var(--radius-m);
-                border-left: 3px solid var(--text-warning);
-            }
-
-            .chromadb-warning {
-                color: var(--text-warning);
-                font-weight: 500;
-                font-size: 0.9em;
-                margin-bottom: 8px;
-            }
-
-            .chromadb-suggestion {
-                color: var(--text-muted);
-                font-size: 0.85em;
-                line-height: 1.4;
-            }
-
-            /* ───────────────────────────────────────────────────────────────────────
-               Search Results
-               ─────────────────────────────────────────────────────────────────────── */
-
-            .chromadb-result-item {
-                padding: 10px 12px;
-                margin-bottom: 6px;
-                background: var(--background-secondary);
-                border-radius: var(--radius-m);
-                border: 1px solid var(--background-modifier-border);
-                cursor: pointer;
-                transition: border-color 0.15s ease, box-shadow 0.15s ease;
-            }
-
-            .chromadb-result-item:hover {
-                border-color: var(--background-modifier-border-hover);
-                box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
-            }
-
-            .chromadb-result-item:last-child {
-                margin-bottom: 0;
-            }
-
-            .chromadb-result-header {
-                display: flex;
-                justify-content: space-between;
-                align-items: flex-start;
-                margin-bottom: 4px;
-            }
-
-            .chromadb-result-source {
-                font-weight: 600;
-                font-size: 0.9em;
-                color: var(--text-normal);
-                word-break: break-word;
-            }
-
-            .chromadb-result-score {
-                color: var(--text-muted);
-                font-size: 0.8em;
-                font-weight: 500;
-                flex-shrink: 0;
-                margin-left: 8px;
-            }
-
-            .chromadb-result-section {
-                display: flex;
-                align-items: center;
-                gap: 4px;
-                font-size: 0.8em;
-                color: var(--text-accent);
-                margin-bottom: 6px;
-            }
-
-            .chromadb-section-icon {
-                display: flex;
-                opacity: 0.7;
-            }
-
-            .chromadb-result-preview {
-                font-size: 0.85em;
-                color: var(--text-muted);
-                line-height: 1.4;
-            }
-
-            /* ───────────────────────────────────────────────────────────────────────
-               Answer Box (AI Synthesis)
-               ─────────────────────────────────────────────────────────────────────── */
-
-            .chromadb-answer-box {
-                background: var(--background-secondary);
-                border: 1px solid var(--background-modifier-border);
-                border-radius: var(--radius-m);
-                padding: 12px;
-                margin-bottom: 12px;
-            }
-
-            .chromadb-answer-header {
-                font-weight: 600;
-                font-size: 0.9em;
-                color: var(--text-accent);
-                margin-bottom: 8px;
-            }
-
-            .chromadb-answer-text {
-                white-space: pre-wrap;
-                line-height: 1.5;
-                font-size: 0.9em;
-            }
-
-            .chromadb-sources {
-                margin-top: 12px;
-                padding-top: 12px;
-                border-top: 1px solid var(--background-modifier-border);
-            }
-
-            .chromadb-sources-header {
-                font-weight: 600;
-                font-size: 0.85em;
-                margin-bottom: 8px;
-                color: var(--text-muted);
-            }
-
-            .chromadb-source-item {
-                display: flex;
-                justify-content: space-between;
-                align-items: center;
-                padding: 6px 10px;
-                background: var(--background-primary);
-                border-radius: var(--radius-s);
-                margin-bottom: 4px;
-                cursor: pointer;
-                font-size: 0.85em;
-                transition: background 0.15s ease;
-            }
-
-            .chromadb-source-item:hover {
-                background: var(--background-modifier-hover);
-            }
-
-            /* ───────────────────────────────────────────────────────────────────────
-               Chat Messages
-               ─────────────────────────────────────────────────────────────────────── */
-
-            .chromadb-message {
-                padding: 10px 12px;
-                border-radius: var(--radius-m);
-                margin-bottom: 8px;
-                max-width: 85%;
-                font-size: 0.9em;
-                line-height: 1.4;
-            }
-
-            .chromadb-message-user {
-                background: var(--interactive-accent);
-                color: var(--text-on-accent);
-                margin-left: auto;
-            }
-
-            .chromadb-message-assistant {
-                background: var(--background-secondary);
-                border: 1px solid var(--background-modifier-border);
-            }
-
-            .chromadb-message-sources {
-                font-size: 0.8em;
-                color: var(--text-muted);
-                margin-top: 8px;
-                padding-top: 8px;
-                border-top: 1px solid var(--background-modifier-border);
-            }
-
-            /* ───────────────────────────────────────────────────────────────────────
-               Autocomplete Suggestions
-               ─────────────────────────────────────────────────────────────────────── */
-
-            .chromadb-input-area-chat {
-                position: relative;
-            }
-
-            .chromadb-suggestions {
+            .cdb-suggestions {
                 position: absolute;
                 bottom: 100%;
-                left: 12px;
-                right: 12px;
+                left: 0;
+                right: 0;
                 max-height: 200px;
                 overflow-y: auto;
                 background: var(--background-primary);
                 border: 1px solid var(--background-modifier-border);
-                border-radius: var(--radius-m);
+                border-radius: 6px;
                 box-shadow: 0 -4px 12px rgba(0, 0, 0, 0.15);
                 margin-bottom: 4px;
                 z-index: 100;
             }
 
-            .chromadb-suggestions.hidden {
-                display: none;
-            }
+            .cdb-suggestions.hidden { display: none; }
 
-            .chromadb-suggestion-item {
+            .cdb-suggestion-item {
                 display: flex;
                 align-items: center;
                 gap: 8px;
@@ -1844,12 +2076,12 @@ export class ChromaDBView extends ItemView {
                 transition: background 0.1s ease;
             }
 
-            .chromadb-suggestion-item:hover,
-            .chromadb-suggestion-item.selected {
+            .cdb-suggestion-item:hover,
+            .cdb-suggestion-item.selected {
                 background: var(--background-modifier-hover);
             }
 
-            .chromadb-suggestion-icon {
+            .cdb-suggestion-icon {
                 display: flex;
                 align-items: center;
                 justify-content: center;
@@ -1859,12 +2091,9 @@ export class ChromaDBView extends ItemView {
                 flex-shrink: 0;
             }
 
-            .chromadb-suggestion-icon svg {
-                width: 16px;
-                height: 16px;
-            }
+            .cdb-suggestion-icon svg { width: 16px; height: 16px; }
 
-            .chromadb-suggestion-text {
+            .cdb-suggestion-text {
                 display: flex;
                 flex-direction: column;
                 gap: 2px;
@@ -1872,8 +2101,8 @@ export class ChromaDBView extends ItemView {
                 flex: 1;
             }
 
-            .chromadb-suggestion-label {
-                font-size: 0.9em;
+            .cdb-suggestion-label {
+                font-size: 12px;
                 font-weight: 500;
                 color: var(--text-normal);
                 white-space: nowrap;
@@ -1881,25 +2110,23 @@ export class ChromaDBView extends ItemView {
                 text-overflow: ellipsis;
             }
 
-            .chromadb-suggestion-desc {
-                font-size: 0.75em;
+            .cdb-suggestion-desc {
+                font-size: 10px;
                 color: var(--text-muted);
                 white-space: nowrap;
                 overflow: hidden;
                 text-overflow: ellipsis;
             }
 
-            /* ───────────────────────────────────────────────────────────────────────
-               Note Preview Tooltip
-               ─────────────────────────────────────────────────────────────────────── */
+            /* ── Note Preview Tooltip ──────────────────────────────────────── */
 
-            .chromadb-note-preview {
+            .cdb-note-preview {
                 position: fixed;
                 width: 300px;
                 max-height: 250px;
                 background: var(--background-primary);
                 border: 1px solid var(--background-modifier-border);
-                border-radius: var(--radius-m);
+                border-radius: 6px;
                 box-shadow: 0 4px 16px rgba(0, 0, 0, 0.2);
                 padding: 12px;
                 z-index: 1000;
@@ -1907,253 +2134,23 @@ export class ChromaDBView extends ItemView {
                 overflow: hidden;
             }
 
-            .chromadb-preview-title {
+            .cdb-preview-title {
                 font-weight: 600;
-                font-size: 0.95em;
+                font-size: 13px;
                 margin-bottom: 8px;
                 padding-bottom: 6px;
                 border-bottom: 1px solid var(--background-modifier-border);
                 color: var(--text-normal);
             }
 
-            .chromadb-preview-content {
-                font-size: 0.85em;
+            .cdb-preview-content {
+                font-size: 12px;
                 color: var(--text-muted);
                 line-height: 1.5;
                 max-height: 180px;
                 overflow: hidden;
                 white-space: pre-wrap;
                 word-wrap: break-word;
-            }
-
-            /* ───────────────────────────────────────────────────────────────────────
-               Sync Tab
-               ─────────────────────────────────────────────────────────────────────── */
-
-            .chromadb-sync-wrapper {
-                display: flex;
-                flex-direction: column;
-                height: 100%;
-                padding: 0;
-                position: relative;
-            }
-
-            .chromadb-sync-status {
-                display: flex;
-                align-items: center;
-                justify-content: space-between;
-                padding: 8px 12px;
-                background: var(--background-secondary);
-                border-bottom: 1px solid var(--background-modifier-border);
-            }
-
-            .chromadb-status-row {
-                display: flex;
-                align-items: center;
-                gap: 8px;
-            }
-
-            .chromadb-status-dot {
-                width: 8px;
-                height: 8px;
-                border-radius: 50%;
-                flex-shrink: 0;
-            }
-
-            .chromadb-status-dot.enabled {
-                background: var(--text-success);
-            }
-
-            .chromadb-status-dot.disabled {
-                background: var(--text-error);
-            }
-
-            .chromadb-status-dot.syncing {
-                background: var(--text-warning);
-                animation: chromadb-pulse 1s infinite;
-            }
-
-            @keyframes chromadb-pulse {
-                0%, 100% { opacity: 1; }
-                50% { opacity: 0.4; }
-            }
-
-            .chromadb-status-row span:last-child {
-                font-size: 0.85em;
-                color: var(--text-muted);
-            }
-
-            .chromadb-pending-count {
-                font-size: 0.85em;
-                font-weight: 500;
-                color: var(--text-warning);
-            }
-
-            /* ───────────────────────────────────────────────────────────────────────
-               Sync Actions (Footer style)
-               ─────────────────────────────────────────────────────────────────────── */
-
-            .chromadb-sync-actions {
-                display: flex;
-                gap: 8px;
-                padding: 12px;
-                border-bottom: 1px solid var(--background-modifier-border);
-                background: var(--background-primary);
-            }
-
-            .chromadb-action-btn {
-                flex: 1;
-                display: flex;
-                align-items: center;
-                justify-content: center;
-                gap: 6px;
-                padding: 8px 12px;
-                border-radius: var(--radius-m);
-                border: 1px solid var(--background-modifier-border);
-                background: var(--background-secondary);
-                color: var(--text-normal);
-                font-size: 0.85em;
-                font-weight: 500;
-                cursor: pointer;
-                transition: background 0.15s ease, border-color 0.15s ease;
-            }
-
-            .chromadb-action-btn:hover:not(:disabled) {
-                background: var(--background-modifier-hover);
-                border-color: var(--background-modifier-border-hover);
-            }
-
-            .chromadb-action-btn:disabled {
-                opacity: 0.5;
-                cursor: not-allowed;
-            }
-
-            .chromadb-action-btn-warning {
-                background: var(--background-modifier-error);
-                border-color: var(--background-modifier-error);
-                color: var(--text-on-accent);
-            }
-
-            .chromadb-action-btn-warning:hover:not(:disabled) {
-                background: var(--text-error);
-                border-color: var(--text-error);
-            }
-
-            /* ───────────────────────────────────────────────────────────────────────
-               Scrollable Content Area
-               ─────────────────────────────────────────────────────────────────────── */
-
-            .chromadb-sync-scroll {
-                flex: 1;
-                overflow-y: auto;
-                padding: 12px;
-            }
-
-            .chromadb-section-header {
-                font-size: 0.75em;
-                font-weight: 600;
-                color: var(--text-muted);
-                text-transform: uppercase;
-                letter-spacing: 0.05em;
-                padding-bottom: 8px;
-                margin-bottom: 8px;
-                border-bottom: 1px solid var(--background-modifier-border);
-            }
-
-            /* ───────────────────────────────────────────────────────────────────────
-               Activity Log
-               ─────────────────────────────────────────────────────────────────────── */
-
-            .chromadb-activity-section {
-                margin-bottom: 16px;
-            }
-
-            .chromadb-activity-list {
-                display: flex;
-                flex-direction: column;
-                gap: 2px;
-            }
-
-            .chromadb-activity-entry {
-                display: flex;
-                gap: 8px;
-                padding: 5px 8px;
-                border-radius: var(--radius-s);
-                background: var(--background-secondary);
-                font-size: 0.8em;
-            }
-
-            .chromadb-activity-time {
-                color: var(--text-faint);
-                white-space: nowrap;
-                font-family: var(--font-monospace);
-                font-size: 0.9em;
-            }
-
-            .chromadb-activity-msg {
-                color: var(--text-muted);
-                flex: 1;
-                overflow: hidden;
-                text-overflow: ellipsis;
-                white-space: nowrap;
-            }
-
-            .chromadb-activity-empty {
-                font-size: 0.8em;
-                color: var(--text-faint);
-                font-style: italic;
-                padding: 8px 0;
-            }
-
-            .chromadb-activity-sync .chromadb-activity-msg {
-                color: var(--text-success);
-            }
-
-            .chromadb-activity-delete .chromadb-activity-msg {
-                color: var(--text-warning);
-            }
-
-            .chromadb-activity-error .chromadb-activity-msg {
-                color: var(--text-error);
-            }
-
-            /* ───────────────────────────────────────────────────────────────────────
-               Database Stats
-               ─────────────────────────────────────────────────────────────────────── */
-
-            .chromadb-db-section {
-                margin-bottom: 16px;
-            }
-
-            .chromadb-db-stats {
-                display: flex;
-                flex-direction: column;
-                gap: 4px;
-            }
-
-            .chromadb-stat-row {
-                display: flex;
-                justify-content: space-between;
-                align-items: center;
-                padding: 6px 10px;
-                background: var(--background-secondary);
-                border-radius: var(--radius-s);
-                font-size: 0.8em;
-            }
-
-            .chromadb-stat-label {
-                color: var(--text-muted);
-            }
-
-            .chromadb-stat-value {
-                color: var(--text-normal);
-                font-weight: 500;
-                font-family: var(--font-monospace);
-                font-size: 0.95em;
-            }
-
-            .chromadb-activity-query .chromadb-activity-msg {
-                color: var(--text-accent);
             }
         `;
         container.appendChild(style);

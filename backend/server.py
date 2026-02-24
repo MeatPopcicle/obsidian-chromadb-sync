@@ -128,7 +128,7 @@ def get_bm25_index(collection_name: str, folder_tag: Optional[str] = None) -> Tu
     # ChromaDB get() with no IDs returns all documents
     where_clause = None
     if folder_tag:
-        where_clause = {"folder_tag": {"$eq": folder_tag.lower()}}
+        where_clause = build_tag_where_clause(folder_tag)
 
     # Get documents in batches (ChromaDB has limits)
     all_docs = []
@@ -228,11 +228,12 @@ class SyncFileResponse(BaseModel):
 
 
 class QueryRequest(BaseModel):
-    collection: str
-    query:      str
-    top_k:      int = 5
-    folder_tag: Optional[str] = None   # Filter by folder tag
-    hybrid:     bool = False           # Use hybrid search (semantic + BM25)
+    collection:  str
+    query:       str
+    top_k:       int = 5
+    folder_tag:  Optional[str] = None   # Legacy: single tag filter
+    folder_tags: Optional[str] = None   # Pipe-delimited: "|tag1|tag2|"
+    hybrid:      bool = False           # Use hybrid search (semantic + BM25)
 
 
 class QueryResult(BaseModel):
@@ -420,20 +421,20 @@ def compute_content_hash(content: bytes | str) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
-def extract_first_tag(tags_value: str) -> str:
-    """Extract first tag from pipe-delimited format for legacy folder_tag field.
+def build_tag_where_clause(tag: str) -> dict:
+    """Build a where clause that matches folder_tags (new pipe-delimited format)
+    with $or fallback for legacy folder_tag (single string) field.
 
-    Input:  "|tag1|tag2|tag3|" or "tag1"
-    Output: "tag1"
+    New format:  folder_tags = "|tag1|tag2|" -> $contains "|tag|"
+    Legacy:      folder_tag  = "tag1"        -> $eq "tag"
     """
-    if not tags_value:
-        return ""
-    # Handle pipe-delimited format
-    for tag in tags_value.split("|"):
-        tag = tag.strip()
-        if tag:
-            return tag.lower()
-    return ""
+    tag = tag.lower().strip()
+    return {
+        "$or": [
+            {"folder_tags": {"$contains": f"|{tag}|"}},
+            {"folder_tag":  {"$eq": tag}},
+        ]
+    }
 
 
 def get_existing_hash(collection, file_path: str) -> Optional[str]:
@@ -546,7 +547,6 @@ async def sync_markdown(request: SyncMarkdownRequest):
                 "total_chunks":    len(parsed.chunks),
                 "header_path":     chunk.header_path,
                 "heading":         heading,  # For direct navigation
-                "folder_tag":      extract_first_tag(tags_value),  # Legacy: first tag for filtering
                 "folder_tags":     tags_value,  # Pipe-delimited: "|tag1|tag2|"
                 "outgoing_links":  ",".join(parsed.wikilinks),
                 "tags":            ",".join(parsed.tags),
@@ -687,7 +687,6 @@ async def sync_pdf(
                 "total_chunks":    len(pdf_chunks),
                 "page_start":      chunk.page_start,
                 "page_end":        chunk.page_end,
-                "folder_tag":      extract_first_tag(tags_value),  # Legacy: first tag for filtering
                 "folder_tags":     tags_value,  # Pipe-delimited: "|tag1|tag2|"
                 "file_type":       "pdf",
                 "content_hash":    content_hash,
@@ -826,7 +825,6 @@ async def sync_xlsx(
                 "sheet_name":      chunk.sheet_name,
                 "row_start":       chunk.row_start,
                 "row_end":         chunk.row_end,
-                "folder_tag":      extract_first_tag(tags_value),  # Legacy: first tag for filtering
                 "folder_tags":     tags_value,
                 "file_type":       "xlsx",
                 "content_hash":    content_hash,
@@ -965,7 +963,6 @@ async def sync_csv(
                 "total_chunks":    len(csv_chunks),
                 "row_start":       chunk.row_start,
                 "row_end":         chunk.row_end,
-                "folder_tag":      extract_first_tag(tags_value),  # Legacy: first tag for filtering
                 "folder_tags":     tags_value,
                 "file_type":       "csv",
                 "content_hash":    content_hash,
@@ -1101,7 +1098,6 @@ async def sync_docx(
                 "chunk_index":     i,
                 "total_chunks":    len(docx_chunks),
                 "heading_path":    chunk.heading_path,
-                "folder_tag":      extract_first_tag(tags_value),  # Legacy: first tag for filtering
                 "folder_tags":     tags_value,
                 "file_type":       "docx",
                 "content_hash":    content_hash,
@@ -1137,16 +1133,17 @@ async def sync_docx(
 @app.post("/query", response_model=QueryResponse)
 async def query_collection(request: QueryRequest):
     """Query a collection with semantic search, optionally using hybrid (semantic + BM25)."""
-    logger.info(f"Query: '{request.query}' in {request.collection}, folder_tag={request.folder_tag}, hybrid={request.hybrid}")
+    # Accept folder_tags (new) or folder_tag (legacy) for filtering
+    filter_tag = request.folder_tags or request.folder_tag
+    logger.info(f"Query: '{request.query}' in {request.collection}, filter_tag={filter_tag}, hybrid={request.hybrid}")
 
     try:
         collection = chroma_client.get_collection(request.collection)
 
-        # Build where clause if folder_tag filter provided
+        # Build where clause if tag filter provided
         where_clause = None
-        if request.folder_tag:
-            tag = request.folder_tag.lower()
-            where_clause = {"folder_tag": {"$eq": tag}}
+        if filter_tag:
+            where_clause = build_tag_where_clause(filter_tag)
 
         # ─────────────────────────────────────────────────────────────────────
         # Step 1: Semantic search
@@ -1167,7 +1164,7 @@ async def query_collection(request: QueryRequest):
         # Step 2: BM25 search (if hybrid enabled)
         # ─────────────────────────────────────────────────────────────────────
         if request.hybrid:
-            bm25_index, bm25_doc_ids = get_bm25_index(request.collection, request.folder_tag)
+            bm25_index, bm25_doc_ids = get_bm25_index(request.collection, filter_tag)
 
             if bm25_doc_ids:
                 # Tokenize query and score
@@ -1246,7 +1243,8 @@ class SynthesizeRequest(BaseModel):
     query:        str
     top_k:        int = 5
     model:        Optional[str] = None   # Override default Ollama model
-    folder_tag:   Optional[str] = None   # Filter by folder tag
+    folder_tag:   Optional[str] = None   # Legacy: single tag filter
+    folder_tags:  Optional[str] = None   # Pipe-delimited: "|tag1|tag2|"
     hybrid:       bool = False           # Use hybrid search (semantic + BM25)
 
 
@@ -1261,7 +1259,9 @@ class SynthesizeResponse(BaseModel):
 @app.post("/query/synthesize", response_model=SynthesizeResponse)
 async def query_synthesize(request: SynthesizeRequest):
     """Query with LLM synthesis - RAG-style answer generation."""
-    logger.info(f"Synthesize query: '{request.query}' in {request.collection}, folder_tag={request.folder_tag}, hybrid={request.hybrid}")
+    # Accept folder_tags (new) or folder_tag (legacy) for filtering
+    filter_tag = request.folder_tags or request.folder_tag
+    logger.info(f"Synthesize query: '{request.query}' in {request.collection}, filter_tag={filter_tag}, hybrid={request.hybrid}")
 
     model = request.model or OLLAMA_MODEL
 
@@ -1272,9 +1272,8 @@ async def query_synthesize(request: SynthesizeRequest):
         collection = chroma_client.get_collection(request.collection)
 
         where_clause = None
-        if request.folder_tag:
-            tag = request.folder_tag.lower()
-            where_clause = {"folder_tag": {"$eq": tag}}
+        if filter_tag:
+            where_clause = build_tag_where_clause(filter_tag)
 
         query_embedding = embedding_model.encode([request.query]).tolist()
 
@@ -1295,7 +1294,7 @@ async def query_synthesize(request: SynthesizeRequest):
 
         if request.hybrid:
             # Run BM25 and combine with RRF
-            bm25_index, bm25_doc_ids = get_bm25_index(request.collection, request.folder_tag)
+            bm25_index, bm25_doc_ids = get_bm25_index(request.collection, filter_tag)
 
             if bm25_doc_ids:
                 query_tokens = tokenize_text(request.query)

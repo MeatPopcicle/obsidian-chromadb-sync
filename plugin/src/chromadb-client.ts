@@ -762,9 +762,9 @@ export class ChromaDBClient {
             top_k:      nResults,
         };
 
-        // Normalize folder tag to lowercase for case-insensitive matching
+        // Send folder_tags (new field) for case-insensitive matching
         if (folderTag) {
-            body.folder_tag = folderTag.toLowerCase();
+            body.folder_tags = folderTag.toLowerCase();
         }
 
         const response = await this.request("/query", "POST", body);
@@ -800,9 +800,9 @@ export class ChromaDBClient {
             body.model = model;
         }
 
-        // Normalize folder tag to lowercase for case-insensitive matching
+        // Send folder_tags (new field) for case-insensitive matching
         if (folderTag) {
-            body.folder_tag = folderTag.toLowerCase();
+            body.folder_tags = folderTag.toLowerCase();
         }
 
         const response = await this.request("/query/synthesize", "POST", body);
