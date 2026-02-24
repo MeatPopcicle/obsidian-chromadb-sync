@@ -45,6 +45,7 @@ export interface ChromaDBSyncSettings {
     csvMaxChunkSize:       number;
     docxChunkSize:         number;
     docxChunkOverlap:      number;
+    defaultSynthesizeMode:    boolean;
     statusBarClickOpensPanel: boolean;
 }
 
@@ -78,6 +79,7 @@ export const DEFAULT_SETTINGS: ChromaDBSyncSettings = {
     csvMaxChunkSize:       2000,
     docxChunkSize:         1500,
     docxChunkOverlap:      200,
+    defaultSynthesizeMode:    true,
     statusBarClickOpensPanel: true,
 };
 
@@ -529,6 +531,18 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
                     dropdown.setValue(this.plugin.settings.ollamaModel);
                 }).catch(() => {});
             });
+
+        new Setting(connectionSection.contentEl)
+            .setName("Default to AI synthesis")
+            .setDesc("When enabled, queries use AI synthesis by default instead of raw search")
+            .addToggle((toggle) =>
+                toggle
+                    .setValue(this.plugin.settings.defaultSynthesizeMode)
+                    .onChange(async (value) => {
+                        this.plugin.settings.defaultSynthesizeMode = value;
+                        await this.plugin.saveSettings();
+                    })
+            );
 
         // ── Automatic Sync ──
         this.createSubHeader(connectionSection.contentEl, "Automatic Sync");

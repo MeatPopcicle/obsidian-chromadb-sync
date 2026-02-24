@@ -28,20 +28,22 @@ interface SlashCommand {
 }
 
 interface QueryBlock {
-    id:         string;
-    query:      string;
-    timestamp:  number;
-    answer?:    string;
-    model?:     string;
-    sources:    Array<{
+    id:              string;
+    query:           string;
+    timestamp:       number;
+    answer?:         string;
+    model?:          string;
+    sources:         Array<{
         source:     string;
         filename:   string;
         distance:   number;
         document?:  string;
         metadata?:  Record<string, unknown>;
     }>;
-    error?:     string;
-    synthesized: boolean;
+    error?:          string;
+    synthesized:     boolean;
+    parentId?:       string;
+    contextSummary?: string;
 }
 
 interface ActivityEntry {
@@ -105,11 +107,12 @@ function formatChromaError(error: Error): FormattedError {
 // ─────────────────────────────────────────────────────────────────────────────
 
 export class ChromaDBView extends ItemView {
-    plugin:          ChromaDBSyncPlugin;
-    contentEl:       HTMLElement;
-    queryBlocks:     QueryBlock[] = [];
-    synthesizeMode:  boolean = false;
-    filterTag:       string = "";
+    plugin:             ChromaDBSyncPlugin;
+    contentEl:          HTMLElement;
+    queryBlocks:        QueryBlock[] = [];
+    synthesizeMode:     boolean = false;
+    filterTag:          string = "";
+    activeContextBlock: QueryBlock | null = null;
 
     // DOM references
     private inputEl:         HTMLTextAreaElement | null = null;
@@ -163,6 +166,9 @@ export class ChromaDBView extends ItemView {
     // ─────────────────────────────────────────────────────────────────────────
 
     async onOpen(): Promise<void> {
+        // Initialize default mode from settings
+        this.synthesizeMode = this.plugin.settings.defaultSynthesizeMode;
+
         // Obsidian view-header action icons
         this.addAction("settings", "Settings", () => {
             const setting = (this.app as any).setting;
@@ -347,6 +353,11 @@ export class ChromaDBView extends ItemView {
         submitBtn.addEventListener("click", () => this.submitQuery());
 
         // ─────────────────────────────────────────────────────────────────────
+        // Context indicator (visible when following up on a previous query)
+        // ─────────────────────────────────────────────────────────────────────
+        this.renderContextIndicator(container);
+
+        // ─────────────────────────────────────────────────────────────────────
         // Options row: filter pills + synthesis toggle
         // ─────────────────────────────────────────────────────────────────────
         const optionsRow = container.createEl("div", { cls: "cdb-options" });
@@ -434,6 +445,61 @@ export class ChromaDBView extends ItemView {
         });
     }
 
+    // ─────────────────────────────────────────────────────────────────────────
+    // Follow-up Context
+    // ─────────────────────────────────────────────────────────────────────────
+
+    private contextIndicatorEl: HTMLElement | null = null;
+
+    private renderContextIndicator(container: HTMLElement): void {
+        this.contextIndicatorEl = container.createEl("div", { cls: "cdb-context-indicator hidden" });
+    }
+
+    private updateContextIndicator(): void {
+        if (!this.contextIndicatorEl) return;
+        this.contextIndicatorEl.empty();
+
+        if (!this.activeContextBlock) {
+            this.contextIndicatorEl.addClass("hidden");
+            if (this.inputEl) {
+                this.inputEl.placeholder = "Search vault or ask a question...";
+            }
+            return;
+        }
+
+        this.contextIndicatorEl.removeClass("hidden");
+
+        const iconEl = this.contextIndicatorEl.createEl("span", { cls: "cdb-context-icon" });
+        setIcon(iconEl, "corner-down-right");
+
+        const truncated = this.activeContextBlock.query.slice(0, 50)
+            + (this.activeContextBlock.query.length > 50 ? "..." : "");
+        this.contextIndicatorEl.createEl("span", {
+            cls:  "cdb-context-text",
+            text: `Following up on: ${truncated}`,
+        });
+
+        const closeBtn = this.contextIndicatorEl.createEl("span", { cls: "cdb-context-close", text: "\u00d7" });
+        closeBtn.addEventListener("click", () => this.clearFollowUpContext());
+
+        if (this.inputEl) {
+            this.inputEl.placeholder = "Ask a follow-up...";
+            this.inputEl.focus();
+        }
+    }
+
+    private setFollowUpContext(block: QueryBlock): void {
+        this.activeContextBlock = block;
+        // Auto-enable synthesis for follow-ups (you're continuing a conversation)
+        this.synthesizeMode = true;
+        this.updateContextIndicator();
+    }
+
+    private clearFollowUpContext(): void {
+        this.activeContextBlock = null;
+        this.updateContextIndicator();
+    }
+
     // ═══════════════════════════════════════════════════════════════════════════
     // Query Submission
     // ═══════════════════════════════════════════════════════════════════════════
@@ -461,14 +527,35 @@ export class ChromaDBView extends ItemView {
         }
 
         // ─────────────────────────────────────────────────────────────────────
+        // Build follow-up context (if following up on a previous query)
+        // ─────────────────────────────────────────────────────────────────────
+        const parentBlock = this.activeContextBlock;
+        let contextSummary: string | undefined;
+
+        if (parentBlock) {
+            const sourceNames = parentBlock.sources.map((s) => s.filename).join(", ");
+            contextSummary = [
+                `Previous question: ${parentBlock.query}`,
+                parentBlock.answer ? `Previous answer: ${parentBlock.answer}` : "",
+                sourceNames ? `Sources consulted: ${sourceNames}` : "",
+            ].filter(Boolean).join("\n");
+        }
+
+        // Clear follow-up state
+        this.activeContextBlock = null;
+        this.updateContextIndicator();
+
+        // ─────────────────────────────────────────────────────────────────────
         // Create query block
         // ─────────────────────────────────────────────────────────────────────
         const block: QueryBlock = {
-            id:          Date.now().toString(),
-            query:       query,
-            timestamp:   Date.now(),
-            sources:     [],
-            synthesized: this.synthesizeMode,
+            id:             Date.now().toString(),
+            query:          query,
+            timestamp:      Date.now(),
+            sources:        [],
+            synthesized:    this.synthesizeMode,
+            parentId:       parentBlock?.id,
+            contextSummary: contextSummary,
         };
         this.queryBlocks.unshift(block);
         this.renderQueryBlocks();
@@ -480,8 +567,10 @@ export class ChromaDBView extends ItemView {
             const filterTag = this.filterTag || undefined;
 
             if (this.synthesizeMode) {
-                // Build context from @mentioned notes
-                let contextQuery = query;
+                // Build context: follow-up context + @mentioned notes
+                let contextQuery = contextSummary
+                    ? `${contextSummary}\n\nFollow-up question: ${query}`
+                    : query;
                 if (this.mentionedNotes.length > 0) {
                     const noteContents: string[] = [];
                     for (const notePath of this.mentionedNotes) {
@@ -699,13 +788,20 @@ export class ChromaDBView extends ItemView {
     }
 
     private renderQueryBlock(container: HTMLElement, block: QueryBlock): void {
-        const blockEl = container.createEl("div", { cls: "cdb-query-block" });
+        const isFollowUp = !!block.parentId;
+        const blockEl = container.createEl("div", {
+            cls:  `cdb-query-block ${isFollowUp ? "cdb-followup" : ""}`,
+            attr: { "data-block-id": block.id },
+        });
 
         // ─────────────────────────────────────────────────────────────────────
         // Query label + text
         // ─────────────────────────────────────────────────────────────────────
         const queryRow = blockEl.createEl("div", { cls: "cdb-qb-query" });
-        queryRow.createEl("span", { cls: "cdb-qb-label", text: "Q" });
+        queryRow.createEl("span", {
+            cls:  `cdb-qb-label ${isFollowUp ? "cdb-qb-label-followup" : ""}`,
+            text: isFollowUp ? "FU" : "Q",
+        });
         const queryText = queryRow.createEl("span", { cls: "cdb-qb-text" });
 
         // Render mentions with highlighting
@@ -763,6 +859,21 @@ export class ChromaDBView extends ItemView {
             // Loading state
             const loading = blockEl.createEl("div", { cls: "cdb-qb-sources" });
             loading.createEl("div", { cls: "cdb-loading", text: block.synthesized ? "Generating answer..." : "Searching..." });
+        }
+
+        // ─────────────────────────────────────────────────────────────────────
+        // Follow-up button (only on completed blocks with answer or sources)
+        // ─────────────────────────────────────────────────────────────────────
+        if ((block.answer || block.sources.length > 0) && !block.error) {
+            const footer = blockEl.createEl("div", { cls: "cdb-qb-footer" });
+            const followUpBtn = footer.createEl("button", { cls: "cdb-followup-btn", text: "Follow up" });
+            const followUpIcon = followUpBtn.createEl("span", { cls: "cdb-followup-icon" });
+            setIcon(followUpIcon, "corner-down-right");
+
+            followUpBtn.addEventListener("click", (e) => {
+                e.stopPropagation();
+                this.setFollowUpContext(block);
+            });
         }
     }
 
@@ -1830,6 +1941,101 @@ export class ChromaDBView extends ItemView {
                 font-style: italic;
                 font-size: 12px;
                 padding: 4px 0;
+            }
+
+            /* ── Follow-up ─────────────────────────────────────────────────── */
+
+            .cdb-query-block.cdb-followup {
+                border-left: 2px solid var(--interactive-accent);
+                margin-left: 8px;
+            }
+
+            .cdb-qb-label-followup {
+                background: rgba(85, 170, 153, 0.12) !important;
+                color: #5a9 !important;
+            }
+
+            .cdb-qb-footer {
+                display: flex;
+                justify-content: flex-end;
+                padding: 2px 14px 8px;
+            }
+
+            .cdb-followup-btn {
+                display: inline-flex;
+                align-items: center;
+                gap: 4px;
+                padding: 3px 8px;
+                font-size: 10px;
+                font-weight: 500;
+                color: var(--text-muted);
+                background: transparent;
+                border: 1px solid var(--background-modifier-border);
+                border-radius: 4px;
+                cursor: pointer;
+                transition: all 0.12s ease;
+            }
+
+            .cdb-followup-btn:hover {
+                color: var(--interactive-accent);
+                border-color: var(--interactive-accent);
+                background: rgba(124, 92, 191, 0.08);
+            }
+
+            .cdb-followup-icon {
+                display: flex;
+            }
+
+            .cdb-followup-icon svg {
+                width: 12px;
+                height: 12px;
+            }
+
+            /* ── Context Indicator ─────────────────────────────────────────── */
+
+            .cdb-context-indicator {
+                display: flex;
+                align-items: center;
+                gap: 6px;
+                padding: 6px 10px;
+                margin-top: 6px;
+                font-size: 11px;
+                color: var(--interactive-accent);
+                background: rgba(124, 92, 191, 0.08);
+                border: 1px solid rgba(124, 92, 191, 0.2);
+                border-radius: 4px;
+            }
+
+            .cdb-context-indicator.hidden { display: none; }
+
+            .cdb-context-icon {
+                display: flex;
+                flex-shrink: 0;
+            }
+
+            .cdb-context-icon svg {
+                width: 12px;
+                height: 12px;
+            }
+
+            .cdb-context-text {
+                flex: 1;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+
+            .cdb-context-close {
+                font-size: 14px;
+                cursor: pointer;
+                opacity: 0.6;
+                flex-shrink: 0;
+                line-height: 1;
+            }
+
+            .cdb-context-close:hover {
+                opacity: 1;
+                color: var(--text-error);
             }
 
             /* ── Sync Footer ───────────────────────────────────────────────── */
