@@ -163,6 +163,21 @@ export class ChromaDBView extends ItemView {
     // ─────────────────────────────────────────────────────────────────────────
 
     async onOpen(): Promise<void> {
+        // Obsidian view-header action icons
+        this.addAction("settings", "Settings", () => {
+            const setting = (this.app as any).setting;
+            if (setting) {
+                setting.open();
+                setting.openTabById("chromadb-sync");
+            }
+        });
+
+        this.addAction("refresh-cw", "Refresh", () => {
+            this.queryBlocks = [];
+            this.renderQueryBlocks();
+            this.renderSyncFooter();
+        });
+
         const container = this.containerEl.children[1] as HTMLElement;
         container.empty();
         container.addClass("cdb-panel");
@@ -1373,8 +1388,8 @@ export class ChromaDBView extends ItemView {
                 display: flex;
                 align-items: center;
                 justify-content: center;
-                width: 26px;
-                height: 26px;
+                width: 28px;
+                height: 28px;
                 border: none;
                 border-radius: 4px;
                 background: transparent;
@@ -1388,9 +1403,11 @@ export class ChromaDBView extends ItemView {
                 color: var(--text-normal);
             }
 
+            .cdb-action-btn .svg-icon,
             .cdb-action-btn svg {
-                width: 14px;
-                height: 14px;
+                width: 18px !important;
+                height: 18px !important;
+                stroke-width: 1.5;
             }
 
             /* ── Query Input Area ──────────────────────────────────────────── */
