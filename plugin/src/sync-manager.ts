@@ -239,28 +239,80 @@ export class SyncManager {
     }
 
     /**
-     * Get folder tags for a file from FolderEntry tags + file-level overrides.
+     * Get folder tags for a file.
      * Returns pipe-delimited string for storage: "|tag1|tag2|"
      *
      * Priority:
      *   1. fileTagOverrides (replaces everything)
-     *   2. Best-matching FolderEntry.tags
-     *   3. fileTags (additional per-file tags)
+     *   2. Best-matching tagRules entry (manual rules, decoupled from inclusion)
+     *   3. Best-matching includeFolders entry (backward compat)
+     *   4. Auto-derived tag from top-level folder (if autoDeriveTags enabled)
+     *   5. fileTags (additional per-file tags, additive)
      */
     getFolderTags(filePath: string): string {
-        // Check for tag override first (highest priority - replaces all tags)
+        // ─────────────────────────────────────────────────────────────────────
+        // 1. File-level override (replaces everything)
+        // ─────────────────────────────────────────────────────────────────────
         const overrides = this.settings.fileTagOverrides?.[filePath];
         if (overrides && overrides.length > 0) {
             return formatFolderTags(overrides);
         }
 
         const tags: string[] = [];
+        let hasManualTags = false;
 
-        // Find best matching FolderEntry (most specific path wins)
+        // ─────────────────────────────────────────────────────────────────────
+        // 2. Tag rules (manual, decoupled from inclusion)
+        // ─────────────────────────────────────────────────────────────────────
+        const tagRuleMatch = this.findBestMatchingEntry(filePath, this.settings.tagRules || []);
+        if (tagRuleMatch && tagRuleMatch.tags.length > 0) {
+            tags.push(...tagRuleMatch.tags);
+            hasManualTags = true;
+        }
+
+        // ─────────────────────────────────────────────────────────────────────
+        // 3. Include folders tags (backward compat)
+        // ─────────────────────────────────────────────────────────────────────
+        if (!hasManualTags) {
+            const includeMatch = this.findBestMatchingEntry(filePath, this.settings.includeFolders);
+            if (includeMatch && includeMatch.tags.length > 0) {
+                tags.push(...includeMatch.tags);
+                hasManualTags = true;
+            }
+        }
+
+        // ─────────────────────────────────────────────────────────────────────
+        // 4. Auto-derive from top-level folder
+        // ─────────────────────────────────────────────────────────────────────
+        if (!hasManualTags && this.settings.autoDeriveTags) {
+            const firstSegment = filePath.split("/")[0];
+            if (firstSegment && firstSegment !== filePath) {
+                const derived = suggestTagFromPath(firstSegment);
+                if (derived) {
+                    tags.push(derived);
+                }
+            }
+        }
+
+        // ─────────────────────────────────────────────────────────────────────
+        // 5. File-level additional tags (additive)
+        // ─────────────────────────────────────────────────────────────────────
+        const customTags = this.settings.fileTags?.[filePath];
+        if (customTags) {
+            tags.push(...customTags);
+        }
+
+        return formatFolderTags(tags);
+    }
+
+    /**
+     * Find the best (most specific) matching FolderEntry for a file path.
+     */
+    private findBestMatchingEntry(filePath: string, entries: FolderEntry[]): FolderEntry | null {
         let bestMatch:    FolderEntry | null = null;
         let bestMatchLen: number = 0;
 
-        for (const entry of this.settings.includeFolders) {
+        for (const entry of entries) {
             const normalized = entry.path.replace(/^\/+/, "").replace(/\/+$/, "");
             if (filePath.startsWith(normalized + "/") || filePath === normalized) {
                 if (normalized.length > bestMatchLen) {
@@ -270,17 +322,7 @@ export class SyncManager {
             }
         }
 
-        if (bestMatch && bestMatch.tags.length > 0) {
-            tags.push(...bestMatch.tags);
-        }
-
-        // Add custom file-specific tags
-        const customTags = this.settings.fileTags?.[filePath];
-        if (customTags) {
-            tags.push(...customTags);
-        }
-
-        return formatFolderTags(tags);
+        return bestMatch;
     }
 
     private matchesPattern(path: string, pattern: string): boolean {

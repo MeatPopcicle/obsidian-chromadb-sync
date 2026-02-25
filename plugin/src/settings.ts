@@ -32,6 +32,8 @@ export interface ChromaDBSyncSettings {
     excludeFiles:          string[];
     fileTags:              Record<string, string[]>;
     fileTagOverrides:      Record<string, string[]>;
+    autoDeriveTags:        boolean;
+    tagRules:              FolderEntry[];
     includeFrontmatter:    boolean;
     includeWikilinks:      boolean;
     includeTags:           boolean;
@@ -66,6 +68,8 @@ export const DEFAULT_SETTINGS: ChromaDBSyncSettings = {
     excludeFiles:          [],
     fileTags:              {},
     fileTagOverrides:      {},
+    autoDeriveTags:        true,
+    tagRules:              [],
     includeFrontmatter:    true,
     includeWikilinks:      true,
     includeTags:           true,
@@ -723,15 +727,48 @@ export class ChromaDBSyncSettingTab extends PluginSettingTab {
         // Tagging
         // ═════════════════════════════════════════════════════════════════════
 
-        const fileTagCount = Object.keys(this.plugin.settings.fileTags || {}).length
+        const tagRuleCount  = (this.plugin.settings.tagRules || []).length;
+        const fileTagCount  = Object.keys(this.plugin.settings.fileTags || {}).length
             + Object.keys(this.plugin.settings.fileTagOverrides || {}).length;
-        const taggingBadge = fileTagCount > 0 ? `${fileTagCount} file${fileTagCount !== 1 ? "s" : ""}` : "";
-        const taggingSection = createCollapsibleSection(containerEl, "File Tags", true, taggingBadge);
+        const totalTagCount = tagRuleCount + fileTagCount;
+        const taggingBadge  = totalTagCount > 0 ? `${totalTagCount} rule${totalTagCount !== 1 ? "s" : ""}` : "";
+        const taggingSection = createCollapsibleSection(containerEl, "Tagging", false, taggingBadge);
         this.sections.push(taggingSection);
 
         taggingSection.contentEl.createEl("p", {
-            text: "Folder tags are configured in Content Selection above. File-level tags below add extras or override folder tags for specific files.",
+            text: "Tags scope your queries to specific documentation sets. Auto-derive assigns tags from folder names; tag rules let you override or customize.",
             cls:  "cdb-sub-description",
+        });
+
+        // ── Auto-derive ──
+        new Setting(taggingSection.contentEl)
+            .setName("Auto-derive tags from folders")
+            .setDesc("Automatically tag files based on their top-level folder name")
+            .addToggle((toggle) =>
+                toggle
+                    .setValue(this.plugin.settings.autoDeriveTags)
+                    .onChange(async (value) => {
+                        this.plugin.settings.autoDeriveTags = value;
+                        await this.plugin.saveSettings();
+                    })
+            );
+
+        // ── Tag Rules ──
+        this.createSubHeader(taggingSection.contentEl, "Tag Rules");
+        taggingSection.contentEl.createEl("p", {
+            text: "Manual tag rules for specific folders. Takes priority over auto-derived tags.",
+            cls:  "cdb-sub-description",
+        });
+
+        const tagRulesContainer = taggingSection.contentEl.createEl("div", { cls: "setting-item-control-full" });
+        new FolderTagListSetting({
+            app:         this.app,
+            containerEl: tagRulesContainer,
+            entries:     this.plugin.settings.tagRules || [],
+            onChange:     async (entries: FolderEntry[]) => {
+                this.plugin.settings.tagRules = entries;
+                await this.plugin.saveSettings();
+            },
         });
 
         // ── Additional Tags ──

@@ -796,6 +796,30 @@ export default class ChromaDBSyncPlugin extends Plugin {
                     }
 
                     // ─────────────────────────────────────────────────────────
+                    // "Add tag rule" - set tags for this folder
+                    // ─────────────────────────────────────────────────────────
+                    const hasTagRule = (this.settings.tagRules || []).some((e) => e.path === folderPath);
+                    if (!hasTagRule) {
+                        menu.addItem((item) => {
+                            item.setTitle("Add tag rule")
+                                .setIcon("tag")
+                                .onClick(() => {
+                                    new FolderAddModal(this.app, folderPath, async (entry) => {
+                                        if (!this.settings.tagRules) {
+                                            this.settings.tagRules = [];
+                                        }
+                                        this.settings.tagRules.push(entry);
+                                        await this.saveSettings();
+                                        const tagInfo = entry.tags.length > 0
+                                            ? ` (tags: ${entry.tags.join(", ")})`
+                                            : "";
+                                        new Notice(`Tag rule added: ${folderPath}${tagInfo}`);
+                                    }).open();
+                                });
+                        });
+                    }
+
+                    // ─────────────────────────────────────────────────────────
                     // "Remove from exclusions" - only if explicitly excluded
                     // ─────────────────────────────────────────────────────────
                     if (isExplicitlyExcluded) {
