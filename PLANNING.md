@@ -14,7 +14,7 @@ Sync an Obsidian vault to ChromaDB for semantic search via Claude Code MCP.
 | Component | Location |
 |-----------|----------|
 | Obsidian Vault | Daily driver machine (git-tracked) |
-| ChromaDB | Nautilus homelab (`10.10.10.136:8001`) |
+| Docker Stack | Nautilus homelab (`10.10.10.30`) — ports 8002, 8003, 8004 |
 | MCP Server | Already configured, working |
 
 ---
@@ -24,31 +24,27 @@ Sync an Obsidian vault to ChromaDB for semantic search via Claude Code MCP.
 ### Nautilus Server Access
 
 ```bash
-ssh 10.10.10.136
+ssh 10.10.10.30
 ```
 
 The server "nautilus" runs the following AI infrastructure:
 
 | Service | Port | Notes |
 |---------|------|-------|
-| ChromaDB | 8001 | Vector database for semantic search |
+| ChromaDB | 8003 | Vector database for semantic search |
 | Open WebUI | 3000 | Web interface (optional, not needed for this project) |
 | Ollama | 11434 | LLM backend (listening on 0.0.0.0) |
 | SearXNG | 8880 | Web search aggregator |
 
 ### ChromaDB Configuration
 
-**Endpoint:** `http://10.10.10.136:8001`
+**Deployed via:** `docker compose up -d` (see `docker-compose.yml`)
 
-**Docker container:**
-```bash
-docker run -d \
-    --name chromadb \
-    -p 8001:8000 \
-    -v chromadb-data:/chroma/chroma \
-    --restart always \
-    chromadb/chroma:latest
-```
+| Service | Container | External Port |
+|---------|-----------|---------------|
+| Backend API | `obsidian-sync-backend` | 8002 |
+| ChromaDB | `chromadb-obsidian` | 8003 |
+| MCP Server | `obsidian-mcp-server` | 8004 |
 
 **Existing collections:**
 - `bcm11_manuals` - BCM 11 PDF documentation (4486 chunks)
@@ -139,38 +135,42 @@ Supports: PDF, Markdown, TXT files with directory recursion and `--pdf`/`--md`/`
 ## Proposed Architecture
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                     Daily Driver                            │
-│                                                             │
-│  ┌─────────────┐    ┌──────────────────────────────────┐   │
-│  │  Obsidian   │    │  obsidian-chromadb-sync          │   │
-│  │  Vault      │───▶│                                  │   │
-│  │  (git)      │    │  • Git-based diff detection      │   │
-│  └─────────────┘    │  • Markdown-aware chunking       │   │
-│        │            │  • Wikilink/tag extraction       │   │
-│        │            │  • Frontmatter → metadata        │   │
-│        ▼            │  • Incremental sync              │   │
-│  ┌─────────────┐    └──────────────────────────────────┘   │
-│  │ .sync_state │                    │                       │
-│  │ (commit SHA)│                    │ HTTP                  │
-│  └─────────────┘                    ▼                       │
-└─────────────────────────────────────────────────────────────┘
-                                      │
-                                      ▼
-                        ┌─────────────────────────┐
-                        │      Nautilus           │
-                        │      10.10.10.136       │
-                        │                         │
-                        │  ┌─────────────────┐    │
-                        │  │   ChromaDB      │    │
-                        │  │   :8001         │    │
-                        │  └─────────────────┘    │
-                        │                         │
-                        │  ┌─────────────────┐    │
-                        │  │   MCP Server    │    │
-                        │  │   (existing)    │    │
-                        │  └─────────────────┘    │
-                        └─────────────────────────┘
+┌──────────────────────────────────────────────────────────────────┐
+│                        Daily Driver                              │
+│                                                                  │
+│  ┌──────────────┐      ┌──────────────────────────────────────┐  │
+│  │  Obsidian    │      │  ChromaDB Sync Plugin                │  │
+│  │  Vault       │─────▶│  • Markdown/PDF/XLSX/CSV/DOCX parse  │  │
+│  │              │      │  • Content hashing (incremental)     │  │
+│  └──────────────┘      │  • Wikilink/tag/frontmatter extract  │  │
+│                        │  • Vault Query side panel            │  │
+│  ┌──────────────┐      └──────────────┬───────────────────────┘  │
+│  │  Claude Code │──── SSE (:8004) ──┐ │                          │
+│  └──────────────┘                   │ │ HTTP (:8002)             │
+└─────────────────────────────────────┼─┼──────────────────────────┘
+                                      │ │
+                                      ▼ ▼
+                    ┌───────────────────────────────────────┐
+                    │  Nautilus (10.10.10.30)               │
+                    │  docker compose                       │
+                    │                                       │
+                    │  ┌─────────────────────────────────┐  │
+                    │  │  MCP Server           :8004     │  │
+                    │  │  (FastAPI/SSE)                   │  │
+                    │  └──────────────┬──────────────────┘  │
+                    │                 │                      │
+                    │  ┌──────────────▼──────────────────┐  │
+                    │  │  Backend API          :8002     │  │
+                    │  │  (FastAPI — sync, query, RAG)   │  │
+                    │  └──┬───────────────────┬─────────┘  │
+                    │     │                   │             │
+                    │     ▼                   ▼             │
+                    │  ┌──────────┐    ┌────────────────┐   │
+                    │  │ ChromaDB │    │ Ollama         │   │
+                    │  │ :8003    │    │ (host network) │   │
+                    │  └──────────┘    │ :11434         │   │
+                    │                  └────────────────┘   │
+                    └───────────────────────────────────────┘
 ```
 
 ---

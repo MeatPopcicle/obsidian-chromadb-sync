@@ -24,7 +24,7 @@ Access via Settings → ChromaDB Sync
 
 | Setting | Description | Default |
 |---------|-------------|---------|
-| Backend URL | URL of the obsidian-sync backend | `http://10.10.10.136:8002` |
+| Backend URL | URL of the obsidian-sync backend | `http://10.10.10.30:8002` |
 | Collection Name | ChromaDB collection to use | `obsidian-vault` |
 
 ### Sync Settings

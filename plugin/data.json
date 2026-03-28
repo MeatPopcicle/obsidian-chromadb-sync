@@ -2,38 +2,29 @@
   "syncEnabled": true,
   "debugEnabled": true,
   "chromaDbUrl": "http://10.10.10.30:8002",
-  "collectionName": "",
+  "collectionName": "chromadb-sync",
   "ollamaModel": "",
   "enablePeriodicSync": false,
   "syncIntervalMinutes": 15,
   "chunkByHeaders": true,
   "maxChunkSize": 2000,
-  "includeFolders": [
-    {
-      "path": "40 Knowledge Base/41 Tools/41.05 RUN.AI/runai-docs-2026-02-11",
-      "tags": []
-    },
-    {
-      "path": "40 Knowledge Base/41 Tools/41.02 Bright Cluster Manager (BMC)/40.02.01 Manuals/BCM 11",
-      "tags": []
-    },
-    {
-      "path": "40 Knowledge Base/41 Tools/41.05 RUN.AI",
-      "tags": []
-    },
-    {
-      "path": "40 Knowledge Base/45 Concepts/45.01 AI",
-      "tags": [
-        "ai"
-      ]
-    }
+  "includeFolders": [],
+  "excludeFolders": [
+    "TMS Mockups",
+    "999 NEW PARADIGM",
+    "200 Professional",
+    "100 Personal",
+    "40 Knowledge Base",
+    "000 Workings",
+    "_Inbox"
   ],
-  "excludeFolders": [],
   "excludePatterns": [],
   "includeFiles": [],
   "excludeFiles": [],
   "fileTags": {},
   "fileTagOverrides": {},
+  "autoDeriveTags": true,
+  "tagRules": [],
   "includeFrontmatter": true,
   "includeWikilinks": true,
   "includeTags": true,
@@ -47,5 +38,6 @@
   "csvMaxChunkSize": 2000,
   "docxChunkSize": 1500,
   "docxChunkOverlap": 200,
+  "defaultSynthesizeMode": true,
   "statusBarClickOpensPanel": true
 }

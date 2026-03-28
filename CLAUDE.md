@@ -8,7 +8,7 @@ Obsidian ChromaDB Sync - An Obsidian plugin that syncs vault contents to ChromaD
 
 **Architecture:**
 - Obsidian plugin (TypeScript) handles parsing, chunking, and HTTP calls
-- ChromaDB server (`10.10.10.136:8001`) handles embeddings and vector storage
+- Docker stack on Nautilus (`10.10.10.30`) handles backend API, embeddings, and vector storage
 - No separate Python server needed - plugin talks directly to ChromaDB HTTP API
 
 ## Build & Development Commands
@@ -79,10 +79,13 @@ plugin/
 - Folder/pattern exclusions
 - Frontmatter/wikilink/tag extraction toggles
 
-## ChromaDB Configuration
+## Server Configuration
 
-- **Endpoint:** `http://10.10.10.136:8001`
-- **Embedding:** Server-side via default embedding function
+- **Host:** Nautilus (`10.10.10.30`)
+- **Backend API:** `http://10.10.10.30:8002`
+- **ChromaDB:** `http://10.10.10.30:8003` (internal `:8000`)
+- **MCP Server:** `http://10.10.10.30:8004/sse`
+- **Embedding:** Server-side via `all-MiniLM-L6-v2`
 - **Collection metadata:** Uses `hnsw:space: cosine`
 
 ## Document Schema
