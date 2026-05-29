@@ -381,10 +381,12 @@ export class ChromaDBView extends ItemView {
         this.inputEl.focus();
     }
 
+    private filterPillsExpanded = false;
+
     private renderFilterPills(container: HTMLElement): void {
         container.empty();
 
-        // Show active filter pill if set
+        // Show active filter pill if set (always visible)
         if (this.filterTag) {
             const activePill = container.createEl("span", { cls: "cdb-filter-pill active" });
             activePill.createEl("span", { text: this.filterTag });
@@ -392,57 +394,65 @@ export class ChromaDBView extends ItemView {
             closeX.addEventListener("click", (e) => {
                 e.stopPropagation();
                 this.filterTag = "";
+                this.filterPillsExpanded = false;
                 this.renderFilterPills(container);
             });
         }
 
-        // "+ Filter" pill to add a tag filter
-        const addPill = container.createEl("span", { cls: "cdb-filter-pill" });
-        addPill.createEl("span", { text: "+ Filter" });
-
-        addPill.addEventListener("click", () => {
-            // Replace pill with inline input
-            addPill.empty();
-            const filterInput = addPill.createEl("input", {
-                type:  "text",
-                cls:   "cdb-filter-inline",
-                attr:  { placeholder: "Tag..." },
-            });
-
-            // Fetch tags for datalist
-            const datalistId = "cdb-filter-tags-" + Date.now();
-            const datalist   = addPill.createEl("datalist", { attr: { id: datalistId } });
-            filterInput.setAttribute("list", datalistId);
-
-            this.plugin.chromaClient.getFolderTags().then((tags) => {
-                for (const tag of tags) {
-                    datalist.createEl("option", { value: tag });
-                }
-            }).catch(() => {});
-
-            filterInput.focus();
-
-            filterInput.addEventListener("keydown", (e) => {
-                if (e.key === "Enter") {
-                    const val = filterInput.value.trim();
-                    if (val) {
-                        this.filterTag = val;
-                    }
-                    this.renderFilterPills(container);
-                }
-                if (e.key === "Escape") {
-                    this.renderFilterPills(container);
-                }
-            });
-
-            filterInput.addEventListener("blur", () => {
-                const val = filterInput.value.trim();
-                if (val) {
-                    this.filterTag = val;
-                }
+        if (!this.filterPillsExpanded) {
+            // ─────────────────────────────────────────────────────────────
+            // Collapsed: show "+ Filter" button
+            // ─────────────────────────────────────────────────────────────
+            const addPill = container.createEl("span", { cls: "cdb-filter-pill" });
+            addPill.createEl("span", { text: "+ Filter" });
+            addPill.addEventListener("click", () => {
+                this.filterPillsExpanded = true;
                 this.renderFilterPills(container);
             });
-        });
+        } else {
+            // ─────────────────────────────────────────────────────────────
+            // Expanded: fetch tags and show all as clickable pills
+            // ─────────────────────────────────────────────────────────────
+            const loadingPill = container.createEl("span", { cls: "cdb-filter-pill", text: "Loading..." });
+
+            this.plugin.chromaClient.getFolderTags().then((tags) => {
+                loadingPill.remove();
+
+                if (tags.length === 0) {
+                    const emptyPill = container.createEl("span", { cls: "cdb-filter-pill", text: "No tags found" });
+                    setTimeout(() => {
+                        this.filterPillsExpanded = false;
+                        this.renderFilterPills(container);
+                    }, 1500);
+                    return;
+                }
+
+                for (const tag of tags) {
+                    if (tag === this.filterTag) continue; // Already shown as active pill
+                    const pill = container.createEl("span", { cls: "cdb-filter-pill cdb-filter-option" });
+                    pill.createEl("span", { text: tag });
+                    pill.addEventListener("click", () => {
+                        this.filterTag = tag;
+                        this.filterPillsExpanded = false;
+                        this.renderFilterPills(container);
+                    });
+                }
+
+                // Collapse button
+                const closePill = container.createEl("span", { cls: "cdb-filter-pill" });
+                closePill.createEl("span", { text: "\u00d7" });
+                closePill.addEventListener("click", () => {
+                    this.filterPillsExpanded = false;
+                    this.renderFilterPills(container);
+                });
+            }).catch(() => {
+                loadingPill.textContent = "Error loading tags";
+                setTimeout(() => {
+                    this.filterPillsExpanded = false;
+                    this.renderFilterPills(container);
+                }, 1500);
+            });
+        }
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -1634,6 +1644,12 @@ export class ChromaDBView extends ItemView {
             }
 
             .cdb-pill-x:hover { opacity: 1; color: var(--text-error); }
+
+            .cdb-filter-option:hover {
+                background: rgba(124, 92, 191, 0.08);
+                border-color: var(--interactive-accent);
+                color: var(--interactive-accent);
+            }
 
             .cdb-filter-inline {
                 width: 60px;
